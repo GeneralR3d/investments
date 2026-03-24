@@ -32,15 +32,20 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             market_value_sgd REAL
         )
     """)
+    try:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN broker TEXT NOT NULL DEFAULT 'tiger'")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # column already exists
     conn.commit()
     return conn
 
 
-def save_snapshot(conn: sqlite3.Connection, snapshot: dict, positions: list[dict]) -> int:
+def save_snapshot(conn: sqlite3.Connection, snapshot: dict, positions: list[dict], broker: str = "tiger") -> int:
     cursor = conn.execute(
-        """INSERT INTO snapshots (captured_at, date, total_sgd, cash_sgd, equities_sgd, usdsgd_rate)
-           VALUES (:captured_at, :date, :total_sgd, :cash_sgd, :equities_sgd, :usdsgd_rate)""",
-        snapshot,
+        """INSERT INTO snapshots (captured_at, date, total_sgd, cash_sgd, equities_sgd, usdsgd_rate, broker)
+           VALUES (:captured_at, :date, :total_sgd, :cash_sgd, :equities_sgd, :usdsgd_rate, :broker)""",
+        {**snapshot, "broker": broker},
     )
     snapshot_id = cursor.lastrowid
     for pos in positions:
@@ -67,11 +72,33 @@ def get_snapshots(conn: sqlite3.Connection) -> pd.DataFrame:
     return pd.read_sql_query("SELECT * FROM snapshots ORDER BY date ASC", conn)
 
 
-def get_latest_snapshot_date(conn: sqlite3.Connection) -> str | None:
-    row = conn.execute(
-        "SELECT date FROM snapshots ORDER BY captured_at DESC LIMIT 1"
-    ).fetchone()
+def get_latest_snapshot_date(conn: sqlite3.Connection, broker: str | None = None) -> str | None:
+    if broker is None:
+        row = conn.execute(
+            "SELECT date FROM snapshots ORDER BY captured_at DESC LIMIT 1"
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT date FROM snapshots WHERE broker = ? ORDER BY captured_at DESC LIMIT 1",
+            (broker,),
+        ).fetchone()
     return row[0] if row else None
+
+
+def get_combined_daily_totals(conn: sqlite3.Connection) -> pd.DataFrame:
+    return pd.read_sql_query(
+        """
+        SELECT date,
+               SUM(total_sgd)    AS total_sgd,
+               SUM(cash_sgd)     AS cash_sgd,
+               SUM(equities_sgd) AS equities_sgd,
+               AVG(usdsgd_rate)  AS usdsgd_rate
+        FROM snapshots
+        GROUP BY date
+        ORDER BY date ASC
+        """,
+        conn,
+    )
 
 
 def get_positions_for_snapshot(conn: sqlite3.Connection, snapshot_id: int) -> pd.DataFrame:
