@@ -16,9 +16,15 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             total_sgd    REAL,
             cash_sgd     REAL,
             equities_sgd REAL,
-            usdsgd_rate  REAL
+            usdsgd_rate  REAL,
+            broker       TEXT DEFAULT 'tiger'
         )
     """)
+    # Migration: add broker column to existing databases
+    try:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN broker TEXT DEFAULT 'tiger'")
+    except sqlite3.OperationalError:
+        pass  # Column already exists
     conn.execute("""
         CREATE TABLE IF NOT EXISTS positions (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,

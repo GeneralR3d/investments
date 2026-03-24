@@ -54,15 +54,15 @@ conn = get_db()
 # Sidebar — snapshot capture (both brokers together)
 # ---------------------------------------------------------------------------
 st.sidebar.title("Portfolio Tracker")
-st.sidebar.caption(f"Account: `{ACCOUNT}`")
+st.sidebar.caption(f"Account: `{TIGER_ACCOUNT}`")
 st.sidebar.divider()
 
-if st.sidebar.button("Log out", use_container_width=True):
+if st.sidebar.button("Log out", width='stretch'):
     st.logout()
 
 st.sidebar.divider()
 
-if st.sidebar.button("Capture Snapshot", type="primary", use_container_width=True):
+if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     today = date.today().isoformat()
     tiger_done = get_latest_snapshot_date(conn, broker="tiger") == today
     moomoo_done = get_latest_snapshot_date(conn, broker="moomoo") == today
@@ -156,7 +156,7 @@ def overview_tab():
         labels={"date": "Date", "total_sgd": "Value (SGD)"},
     )
     fig_line.update_layout(showlegend=False, hovermode="x unified")
-    st.plotly_chart(fig_line, use_container_width=True)
+    st.plotly_chart(fig_line, width='stretch')
 
     st.subheader("Cash vs Equities")
     fig_bar = px.bar(
@@ -173,7 +173,7 @@ def overview_tab():
         )
     )
     fig_bar.update_layout(hovermode="x unified")
-    st.plotly_chart(fig_bar, use_container_width=True)
+    st.plotly_chart(fig_bar, width='stretch')
 
 
 with tab_overview:
@@ -192,7 +192,7 @@ with tab_holdings:
 
     with col_tiger:
         st.markdown("**Tiger Brokers**")
-        if st.button("Refresh Tiger Holdings", use_container_width=False):
+        if st.button("Refresh Tiger Holdings", width='content'):
             with st.spinner("Fetching live positions from Tiger..."):
                 try:
                     config = get_client_config()
@@ -212,7 +212,7 @@ with tab_holdings:
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
                 ]
                 pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency"]
-                st.dataframe(pos_df, use_container_width=True, hide_index=True)
+                st.dataframe(pos_df, width='stretch', hide_index=True)
             else:
                 st.info("No open positions found.")
         else:
@@ -220,7 +220,7 @@ with tab_holdings:
 
     with col_moomoo:
         st.markdown("**MooMoo (Futu)**")
-        if st.button("Refresh MooMoo Holdings", use_container_width=False):
+        if st.button("Refresh MooMoo Holdings", width='content'):
             with st.spinner("Fetching live positions from MooMoo..."):
                 try:
                     st.session_state.moomoo_holdings = moomoo_get_positions_live()
@@ -238,7 +238,7 @@ with tab_holdings:
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
                 ]
                 pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency"]
-                st.dataframe(pos_df, use_container_width=True, hide_index=True)
+                st.dataframe(pos_df, width='stretch', hide_index=True)
             else:
                 st.info("No open positions found.")
         else:
@@ -260,7 +260,7 @@ def history_tab():
     for col in ["Total (SGD)", "Cash (SGD)", "Equities (SGD)"]:
         display[col] = display[col].apply(lambda x: f"${x:,.2f}")
     display["USD/SGD Rate"] = display["USD/SGD Rate"].apply(lambda x: f"{x:.4f}")
-    st.dataframe(display.iloc[::-1], use_container_width=True, hide_index=True)
+    st.dataframe(display.iloc[::-1], width='stretch', hide_index=True)
 
 
 with tab_history:
@@ -296,7 +296,7 @@ with tab_banks:
             ),
         },
         num_rows="dynamic",
-        use_container_width=True,
+        width='stretch',
         hide_index=True,
     )
 
@@ -304,7 +304,7 @@ with tab_banks:
     if not edited_ba.empty:
         edited_ba = edited_ba.copy()
         for col in ["cash", "fixed_deposits", "outstanding_loans"]:
-            edited_ba[col] = edited_ba[col].fillna(0)
+            edited_ba[col] = edited_ba[col].fillna(0).astype(float)
         edited_ba["Total"] = edited_ba["cash"] + edited_ba["fixed_deposits"] - edited_ba["outstanding_loans"]
 
         usdsgd = get_last_usdsgd_rate(conn)
@@ -326,7 +326,7 @@ with tab_banks:
                 "currency": st.column_config.TextColumn("Currency"),
                 "Total": st.column_config.NumberColumn("Total", format="%.2f"),
             },
-            use_container_width=True,
+            width='stretch',
             hide_index=True,
         )
 

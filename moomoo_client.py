@@ -1,12 +1,17 @@
 from datetime import datetime
 
 import requests
-from futu import OpenSecTradeContext, RET_OK, TrdEnv
+from futu import OpenSecTradeContext, RET_OK, SecurityFirm, TrdEnv, TrdMarket
 
 MOOMOO_HOST = "127.0.0.1"
 MOOMOO_PORT = 11111
 FX_API_URL = "https://open.er-api.com/v6/latest/USD"
 FALLBACK_USDSGD = 1.35  # stale placeholder — only used if FX API is unreachable
+
+# Only SG accounts are available
+_MARKETS = [
+    (TrdMarket.SG, SecurityFirm.FUTUSG),
+]
 
 
 def get_usdsgd_rate() -> float:
@@ -19,51 +24,72 @@ def get_usdsgd_rate() -> float:
         return FALLBACK_USDSGD
 
 
-def get_positions(trd_ctx: OpenSecTradeContext) -> list[dict]:
-    ret, data = trd_ctx.position_list_query(trd_env=TrdEnv.REAL)
-    if ret != RET_OK:
-        raise RuntimeError(f"position_list_query failed: {data}")
-    if data.empty:
-        return []
+def _open_ctx(market, security_firm) -> OpenSecTradeContext:
+    return OpenSecTradeContext(
+        filter_trdmarket=market,
+        security_firm=security_firm,
+        host=MOOMOO_HOST,
+        port=MOOMOO_PORT,
+    )
+
+
+def get_positions_live() -> list[dict]:
     result = []
-    for _, row in data.iterrows():
-        symbol = str(row["code"]).split(".", 1)[-1]
-        result.append({
-            "symbol": symbol,
-            "quantity": float(row.get("qty", 0) or 0),
-            "avg_cost": float(row.get("cost_price", 0) or 0),
-            "market_price": float(row.get("last_price", 0) or 0),
-            "market_value": float(row.get("market_val", 0) or 0),
-            "currency": str(row.get("currency", "USD")),
-        })
+    for market, firm in _MARKETS:
+        with _open_ctx(market, firm) as ctx:
+            ret, data = ctx.position_list_query(trd_env=TrdEnv.REAL)
+            if ret != RET_OK:
+                raise RuntimeError(f"position_list_query failed: {data}")
+            if data.empty:
+                continue
+            for _, row in data.iterrows():
+                symbol = str(row["code"]).split(".", 1)[-1]
+                result.append({
+                    "symbol": symbol,
+                    "quantity": float(row.get("qty", 0) or 0),
+                    "avg_cost": float(row.get("cost_price", 0) or 0),
+                    "market_price": float(row.get("last_price", 0) or 0),
+                    "market_value": float(row.get("market_val", 0) or 0),
+                    "currency": str(row.get("currency", "USD")),
+                })
     return result
-
-
-def get_cash_balance(trd_ctx: OpenSecTradeContext) -> dict:
-    ret, data = trd_ctx.accinfo_query(trd_env=TrdEnv.REAL)
-    if ret != RET_OK:
-        raise RuntimeError(f"accinfo_query failed: {data}")
-    cash_sgd = 0.0
-    cash_usd = 0.0
-    for _, row in data.iterrows():
-        currency = str(row.get("currency", "USD"))
-        cash = float(row.get("cash", 0) or 0)
-        if currency == "SGD":
-            cash_sgd += cash
-        elif currency == "USD":
-            cash_usd += cash
-    return {"cash_sgd": cash_sgd, "cash_usd": cash_usd}
 
 
 def capture_snapshot() -> tuple[dict, list[dict]]:
     usdsgd = get_usdsgd_rate()
+    positions = []
+    cash_sgd = 0.0
+    cash_usd = 0.0
 
-    with OpenSecTradeContext(host=MOOMOO_HOST, port=MOOMOO_PORT) as trd_ctx:
-        positions = get_positions(trd_ctx)
-        cash_data = get_cash_balance(trd_ctx)
+    for market, firm in _MARKETS:
+        with _open_ctx(market, firm) as ctx:
+            ret, data = ctx.position_list_query(trd_env=TrdEnv.REAL)
+            if ret != RET_OK:
+                raise RuntimeError(f"position_list_query failed: {data}")
+            if not data.empty:
+                for _, row in data.iterrows():
+                    symbol = str(row["code"]).split(".", 1)[-1]
+                    positions.append({
+                        "symbol": symbol,
+                        "quantity": float(row.get("qty", 0) or 0),
+                        "avg_cost": float(row.get("cost_price", 0) or 0),
+                        "market_price": float(row.get("last_price", 0) or 0),
+                        "market_value": float(row.get("market_val", 0) or 0),
+                        "currency": str(row.get("currency", "USD")),
+                    })
 
-    cash_sgd = cash_data["cash_sgd"] + cash_data["cash_usd"] * usdsgd
+            ret2, info = ctx.accinfo_query(trd_env=TrdEnv.REAL)
+            if ret2 != RET_OK:
+                raise RuntimeError(f"accinfo_query failed: {info}")
+            for _, row in info.iterrows():
+                currency = str(row.get("currency", "USD"))
+                cash = float(row.get("cash", 0) or 0)
+                if currency == "SGD":
+                    cash_sgd += cash
+                elif currency == "USD":
+                    cash_usd += cash
 
+    total_cash_sgd = cash_sgd + cash_usd * usdsgd
     equities_sgd = 0.0
     for pos in positions:
         if pos["currency"] == "USD":
@@ -76,15 +102,10 @@ def capture_snapshot() -> tuple[dict, list[dict]]:
     snapshot = {
         "captured_at": now.isoformat(),
         "date": now.date().isoformat(),
-        "total_sgd": cash_sgd + equities_sgd,
-        "cash_sgd": cash_sgd,
+        "total_sgd": total_cash_sgd + equities_sgd,
+        "cash_sgd": total_cash_sgd,
         "equities_sgd": equities_sgd,
         "usdsgd_rate": usdsgd,
     }
 
     return snapshot, positions
-
-
-def get_positions_live() -> list[dict]:
-    with OpenSecTradeContext(host=MOOMOO_HOST, port=MOOMOO_PORT) as trd_ctx:
-        return get_positions(trd_ctx)

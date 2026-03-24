@@ -9,4 +9,5 @@ dependencies = [
     "streamlit",
     "pandas",
     "plotly",
+    "authlib>=1.6.9",
 ]
