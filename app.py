@@ -5,13 +5,19 @@ import plotly.express as px
 import streamlit as st
 
 from database import (
+    get_bank_accounts,
+    get_last_usdsgd_rate,
     get_latest_snapshot_date,
     get_snapshots,
     init_db,
+    save_bank_accounts,
     save_snapshot,
 )
+
 from tiger_client import ACCOUNT, capture_snapshot, get_client_config, get_positions
 from tigeropen.trade.trade_client import TradeClient
+
+BANKS = ["DBS", "OCBC", "UOB", "Wells Fargo", "Bank of America", "SingLife", "Trust Bank", "MariBank"]
 
 st.set_page_config(page_title="Investment Portfolio", layout="wide")
 
@@ -54,7 +60,7 @@ if st.sidebar.button("Capture Snapshot", type="primary", use_container_width=Tru
 # Main tabs
 # ---------------------------------------------------------------------------
 st.title("Investment Portfolio")
-tab_overview, tab_holdings, tab_history = st.tabs(["Overview", "Holdings", "History"])
+tab_overview, tab_holdings, tab_history, tab_banks = st.tabs(["Overview", "Holdings", "History", "Bank Accounts"])
 
 
 # --- Overview ---------------------------------------------------------------
@@ -74,11 +80,30 @@ def overview_tab():
             return None
         return f"{latest[col] - prev[col]:+,.0f}"
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Total (SGD)", f"${latest['total_sgd']:,.0f}", delta("total_sgd"))
-    col2.metric("Cash (SGD)", f"${latest['cash_sgd']:,.0f}", delta("cash_sgd"))
-    col3.metric("Equities (SGD)", f"${latest['equities_sgd']:,.0f}", delta("equities_sgd"))
-    col4.metric("Last Snapshot", latest["date"])
+    # Bank accounts total in SGD
+    ba_df = get_bank_accounts(conn)
+    usdsgd = get_last_usdsgd_rate(conn) or 1.0
+    if ba_df.empty:
+        bank_total_sgd = 0.0
+    else:
+        ba_df = ba_df.copy()
+        ba_df["cash"] = ba_df["cash"].fillna(0)
+        ba_df["fixed_deposits"] = ba_df["fixed_deposits"].fillna(0)
+        ba_df["outstanding_loans"] = ba_df["outstanding_loans"].fillna(0)
+        ba_df["subtotal"] = ba_df["cash"] + ba_df["fixed_deposits"] - ba_df["outstanding_loans"]
+        ba_df["subtotal_sgd"] = ba_df.apply(
+            lambda r: r["subtotal"] * usdsgd if r["currency"] == "USD" else r["subtotal"], axis=1
+        )
+        bank_total_sgd = ba_df["subtotal_sgd"].sum()
+
+    net_worth = latest["total_sgd"] + bank_total_sgd
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Net Worth (SGD)", f"${net_worth:,.0f}")
+    col2.metric("Tiger Portfolio", f"${latest['total_sgd']:,.0f}", delta("total_sgd"))
+    col3.metric("Cash (Tiger)", f"${latest['cash_sgd']:,.0f}", delta("cash_sgd"))
+    col4.metric("Equities (Tiger)", f"${latest['equities_sgd']:,.0f}", delta("equities_sgd"))
+    col5.metric("Bank Accounts", f"${bank_total_sgd:,.0f}")
 
     st.subheader("Total Portfolio Value Over Time")
     fig_line = px.line(
@@ -169,3 +194,75 @@ def history_tab():
 
 with tab_history:
     history_tab()
+
+
+# --- Bank Accounts ----------------------------------------------------------
+with tab_banks:
+    st.subheader("Bank Accounts")
+
+    ba_df = get_bank_accounts(conn)
+
+    edited_ba = st.data_editor(
+        ba_df,
+        column_config={
+            "bank_name": st.column_config.SelectboxColumn(
+                "Bank", options=BANKS, required=True, width="medium"
+            ),
+            "account_name": st.column_config.TextColumn(
+                "Account Name", required=True, width="medium"
+            ),
+            "cash": st.column_config.NumberColumn(
+                "Cash", min_value=0, format="%.2f", width="small"
+            ),
+            "fixed_deposits": st.column_config.NumberColumn(
+                "Fixed Deposits", min_value=0, format="%.2f", width="small"
+            ),
+            "outstanding_loans": st.column_config.NumberColumn(
+                "Outstanding Loans", min_value=0, format="%.2f", width="small"
+            ),
+            "currency": st.column_config.SelectboxColumn(
+                "Currency", options=["SGD", "USD"], width="small"
+            ),
+        },
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    # Per-account and grand totals
+    if not edited_ba.empty:
+        edited_ba = edited_ba.copy()
+        for col in ["cash", "fixed_deposits", "outstanding_loans"]:
+            edited_ba[col] = edited_ba[col].fillna(0)
+        edited_ba["Total"] = edited_ba["cash"] + edited_ba["fixed_deposits"] - edited_ba["outstanding_loans"]
+
+        usdsgd = get_last_usdsgd_rate(conn)
+        has_usd = (edited_ba.get("currency") == "USD").any()
+
+        total_sgd_parts = edited_ba.apply(
+            lambda r: r["Total"] * (usdsgd or 1.0) if r.get("currency") == "USD" else r["Total"], axis=1
+        )
+        grand_total = total_sgd_parts.sum()
+
+        st.dataframe(
+            edited_ba[["bank_name", "account_name", "cash", "fixed_deposits", "outstanding_loans", "currency", "Total"]],
+            column_config={
+                "bank_name": st.column_config.TextColumn("Bank"),
+                "account_name": st.column_config.TextColumn("Account Name"),
+                "cash": st.column_config.NumberColumn("Cash", format="%.2f"),
+                "fixed_deposits": st.column_config.NumberColumn("Fixed Deposits", format="%.2f"),
+                "outstanding_loans": st.column_config.NumberColumn("Outstanding Loans", format="%.2f"),
+                "currency": st.column_config.TextColumn("Currency"),
+                "Total": st.column_config.NumberColumn("Total", format="%.2f"),
+            },
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        rate_note = f" (USD converted at {usdsgd:.4f})" if has_usd and usdsgd else ""
+        st.metric("Grand Total (SGD)", f"${grand_total:,.2f}", help=f"Sum of all account totals in SGD{rate_note}")
+
+    if st.button("Save Changes", type="primary"):
+        save_bank_accounts(conn, edited_ba if not edited_ba.empty else ba_df)
+        st.success("Saved.")
+        st.rerun()

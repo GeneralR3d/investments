@@ -32,6 +32,17 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             market_value_sgd REAL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS bank_accounts (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            bank_name         TEXT NOT NULL,
+            account_name      TEXT NOT NULL,
+            cash              REAL DEFAULT 0,
+            fixed_deposits    REAL DEFAULT 0,
+            outstanding_loans REAL DEFAULT 0,
+            currency          TEXT DEFAULT 'SGD'
+        )
+    """)
     conn.commit()
     return conn
 
@@ -78,3 +89,40 @@ def get_positions_for_snapshot(conn: sqlite3.Connection, snapshot_id: int) -> pd
     return pd.read_sql_query(
         "SELECT * FROM positions WHERE snapshot_id = ?", conn, params=(snapshot_id,)
     )
+
+
+_BANK_COLS = ["bank_name", "account_name", "cash", "fixed_deposits", "outstanding_loans", "currency"]
+
+
+def get_bank_accounts(conn: sqlite3.Connection) -> pd.DataFrame:
+    df = pd.read_sql_query("SELECT * FROM bank_accounts ORDER BY id ASC", conn)
+    if df.empty:
+        return pd.DataFrame(columns=_BANK_COLS)
+    return df[_BANK_COLS]
+
+
+def save_bank_accounts(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
+    conn.execute("DELETE FROM bank_accounts")
+    for _, row in df.iterrows():
+        if not row.get("bank_name") and not row.get("account_name"):
+            continue
+        conn.execute(
+            """INSERT INTO bank_accounts (bank_name, account_name, cash, fixed_deposits, outstanding_loans, currency)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                row.get("bank_name", ""),
+                row.get("account_name", ""),
+                float(row.get("cash") or 0),
+                float(row.get("fixed_deposits") or 0),
+                float(row.get("outstanding_loans") or 0),
+                row.get("currency", "SGD"),
+            ),
+        )
+    conn.commit()
+
+
+def get_last_usdsgd_rate(conn: sqlite3.Connection) -> float | None:
+    row = conn.execute(
+        "SELECT usdsgd_rate FROM snapshots ORDER BY captured_at DESC LIMIT 1"
+    ).fetchone()
+    return row[0] if row else None
