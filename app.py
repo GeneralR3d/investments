@@ -22,6 +22,21 @@ BANKS = ["DBS", "OCBC", "UOB", "Wells Fargo", "Bank of America", "SingLife", "Tr
 st.set_page_config(page_title="Investment Portfolio", layout="wide")
 
 # ---------------------------------------------------------------------------
+# Auth guard
+# ---------------------------------------------------------------------------
+if not st.user.is_logged_in:
+    st.title("Investment Portfolio")
+    st.info("Please log in to continue.")
+    if st.button("Log in with Google", type="primary"):
+        st.login()
+    st.stop()
+
+_allowed_email = st.secrets["auth"].get("allowed_email", "")
+if _allowed_email and st.user.email != _allowed_email:
+    st.error("Access denied.")
+    st.stop()
+
+# ---------------------------------------------------------------------------
 # DB connection (cached across reruns)
 # ---------------------------------------------------------------------------
 @st.cache_resource
@@ -36,6 +51,11 @@ conn = get_db()
 # ---------------------------------------------------------------------------
 st.sidebar.title("Portfolio Tracker")
 st.sidebar.caption(f"Account: `{ACCOUNT}`")
+st.sidebar.divider()
+
+if st.sidebar.button("Log out", use_container_width=True):
+    st.logout()
+
 st.sidebar.divider()
 
 if st.sidebar.button("Capture Snapshot", type="primary", use_container_width=True):
