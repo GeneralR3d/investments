@@ -7,6 +7,7 @@ import streamlit as st
 
 from analytics import (
     compute_cagr_components,
+    project_growth,
     project_growth_range,
     required_monthly_contribution,
 )
@@ -17,6 +18,7 @@ from database import (
     get_crypto_holdings,
     get_last_usdsgd_rate,
     get_snapshots,
+    has_snapshot_today,
     init_db,
     save_bank_account_snapshot,
     save_bank_accounts,
@@ -97,99 +99,121 @@ def _compute_bank_totals_sgd(conn):
     return cash_sgd, fd_sgd, loan_sgd, cash_sgd + fd_sgd - loan_sgd
 
 
-if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
+def _run_capture_snapshot(conn, write=None):
+    """Capture all snapshots. write(msg) is an optional progress callback."""
+    if write is None:
+        write = lambda _: None
     today = date.today().isoformat()
+    errors = []
+
+    try:
+        write("Fetching Tiger Brokers...")
+        snapshot, positions = tiger_capture_snapshot(TIGER_ACCOUNT)
+        save_snapshot(conn, snapshot, positions, broker="tiger")
+        write(f"Tiger: SGD {snapshot['total_sgd']:,.2f}")
+    except Exception as exc:
+        errors.append(f"Tiger: {exc}")
+
+    try:
+        write("Fetching MooMoo...")
+        snapshot, positions = moomoo_capture_snapshot()
+        save_snapshot(conn, snapshot, positions, broker="moomoo")
+        write(f"MooMoo: SGD {snapshot['total_sgd']:,.2f}")
+    except Exception as exc:
+        errors.append(f"MooMoo: {exc}")
+
+    try:
+        write("Fetching CDP (SGX) prices...")
+        cdp_df = get_cdp_holdings(conn)
+        if not cdp_df.empty:
+            symbols = cdp_df["symbol"].str.upper().tolist()
+            prices = get_sgx_prices(symbols)
+            cdp_positions = []
+            cdp_total = 0.0
+            for _, row in cdp_df.iterrows():
+                sym = str(row["symbol"]).upper()
+                qty = float(row["quantity"] or 0)
+                price = prices.get(sym, 0.0)
+                value = qty * price
+                cdp_total += value
+                cdp_positions.append({
+                    "symbol": sym,
+                    "quantity": qty,
+                    "avg_cost": None,
+                    "market_price": price,
+                    "market_value": value,
+                    "currency": "SGD",
+                    "market_value_sgd": value,
+                })
+            usdsgd = get_last_usdsgd_rate(conn) or 1.0
+            cdp_snapshot = {
+                "captured_at": datetime.now().isoformat(),
+                "date": today,
+                "total_sgd": cdp_total,
+                "cash_sgd": 0.0,
+                "equities_sgd": cdp_total,
+                "usdsgd_rate": usdsgd,
+            }
+            save_snapshot(conn, cdp_snapshot, cdp_positions, broker="cdp")
+            write(f"CDP: SGD {cdp_total:,.2f}")
+        else:
+            write("CDP: no holdings, skipping")
+    except Exception as exc:
+        errors.append(f"CDP: {exc}")
+
+    try:
+        write("Saving bank account snapshot...")
+        cash_sgd, fd_sgd, loan_sgd, bank_total = _compute_bank_totals_sgd(conn)
+        save_bank_account_snapshot(conn, today, bank_total, cash_sgd, fd_sgd, loan_sgd)
+        write(f"Banks: SGD {bank_total:,.2f}")
+    except Exception as exc:
+        errors.append(f"Banks: {exc}")
+
+    try:
+        write("Saving crypto snapshot...")
+        crypto_df = get_crypto_holdings(conn)
+        if not crypto_df.empty:
+            crypto_total = (crypto_df["quantity"].astype(float) * crypto_df["manual_price_sgd"].astype(float)).sum()
+            usdsgd_rate = get_last_usdsgd_rate(conn) or 1.0
+            crypto_snapshot = {
+                "captured_at": datetime.now().isoformat(),
+                "date": today,
+                "total_sgd": crypto_total,
+                "cash_sgd": 0.0,
+                "equities_sgd": 0.0,
+                "usdsgd_rate": usdsgd_rate,
+            }
+            save_snapshot(conn, crypto_snapshot, [], broker="crypto")
+            write(f"Crypto: SGD {crypto_total:,.2f}")
+        else:
+            write("Crypto: no holdings, skipping")
+    except Exception as exc:
+        errors.append(f"Crypto: {exc}")
+
+    return errors
+
+
+if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     with st.sidebar.status("Capturing net worth snapshot...", expanded=True) as status:
-        errors = []
-
-        try:
-            status.write("Fetching Tiger Brokers...")
-            snapshot, positions = tiger_capture_snapshot(TIGER_ACCOUNT)
-            save_snapshot(conn, snapshot, positions, broker="tiger")
-            status.write(f"Tiger: SGD {snapshot['total_sgd']:,.2f}")
-        except Exception as exc:
-            errors.append(f"Tiger: {exc}")
-
-        try:
-            status.write("Fetching MooMoo...")
-            snapshot, positions = moomoo_capture_snapshot()
-            save_snapshot(conn, snapshot, positions, broker="moomoo")
-            status.write(f"MooMoo: SGD {snapshot['total_sgd']:,.2f}")
-        except Exception as exc:
-            errors.append(f"MooMoo: {exc}")
-
-        try:
-            status.write("Fetching CDP (SGX) prices...")
-            cdp_df = get_cdp_holdings(conn)
-            if not cdp_df.empty:
-                symbols = cdp_df["symbol"].str.upper().tolist()
-                prices = get_sgx_prices(symbols)
-                cdp_positions = []
-                cdp_total = 0.0
-                for _, row in cdp_df.iterrows():
-                    sym = str(row["symbol"]).upper()
-                    qty = float(row["quantity"] or 0)
-                    price = prices.get(sym, 0.0)
-                    value = qty * price
-                    cdp_total += value
-                    cdp_positions.append({
-                        "symbol": sym,
-                        "quantity": qty,
-                        "avg_cost": None,
-                        "market_price": price,
-                        "market_value": value,
-                        "currency": "SGD",
-                        "market_value_sgd": value,
-                    })
-                usdsgd = get_last_usdsgd_rate(conn) or 1.0
-                cdp_snapshot = {
-                    "captured_at": datetime.now().isoformat(),
-                    "date": today,
-                    "total_sgd": cdp_total,
-                    "cash_sgd": 0.0,
-                    "equities_sgd": cdp_total,
-                    "usdsgd_rate": usdsgd,
-                }
-                save_snapshot(conn, cdp_snapshot, cdp_positions, broker="cdp")
-                status.write(f"CDP: SGD {cdp_total:,.2f}")
-            else:
-                status.write("CDP: no holdings, skipping")
-        except Exception as exc:
-            errors.append(f"CDP: {exc}")
-
-        try:
-            status.write("Saving bank account snapshot...")
-            cash_sgd, fd_sgd, loan_sgd, bank_total = _compute_bank_totals_sgd(conn)
-            save_bank_account_snapshot(conn, today, bank_total, cash_sgd, fd_sgd, loan_sgd)
-            status.write(f"Banks: SGD {bank_total:,.2f}")
-        except Exception as exc:
-            errors.append(f"Banks: {exc}")
-
-        try:
-            status.write("Saving crypto snapshot...")
-            crypto_df = get_crypto_holdings(conn)
-            if not crypto_df.empty:
-                crypto_total = (crypto_df["quantity"].astype(float) * crypto_df["manual_price_sgd"].astype(float)).sum()
-                usdsgd_rate = get_last_usdsgd_rate(conn) or 1.0
-                crypto_snapshot = {
-                    "captured_at": datetime.now().isoformat(),
-                    "date": today,
-                    "total_sgd": crypto_total,
-                    "cash_sgd": 0.0,
-                    "equities_sgd": 0.0,
-                    "usdsgd_rate": usdsgd_rate,
-                }
-                save_snapshot(conn, crypto_snapshot, [], broker="crypto")
-                status.write(f"Crypto: SGD {crypto_total:,.2f}")
-            else:
-                status.write("Crypto: no holdings, skipping")
-        except Exception as exc:
-            errors.append(f"Crypto: {exc}")
-
+        errors = _run_capture_snapshot(conn, write=status.write)
         if errors:
             status.update(label="Completed with errors: " + "; ".join(errors), state="error")
         else:
             status.update(label="Saved successfully", state="complete")
+    st.rerun()
+
+# ---------------------------------------------------------------------------
+# Auto-capture on first load if no snapshot exists for today
+# ---------------------------------------------------------------------------
+if "auto_snapshot_checked" not in st.session_state:
+    st.session_state["auto_snapshot_checked"] = True
+    if not has_snapshot_today(conn):
+        with st.spinner("Taking today's snapshot automatically..."):
+            errors = _run_capture_snapshot(conn)
+        if errors:
+            st.toast("Auto-snapshot completed with errors: " + "; ".join(errors), icon="⚠️")
+        else:
+            st.toast("Today's snapshot captured automatically.", icon="✅")
         st.rerun()
 
 # ---------------------------------------------------------------------------
@@ -410,9 +434,9 @@ def overview_tab():
     # --- Contribution calculator --------------------------------------------
     st.subheader("Target Contribution Calculator")
     tgt_c1, tgt_c2, tgt_c3 = st.columns(3)
-    tgt_value = tgt_c1.number_input("Target net worth (SGD)", 100_000, 100_000_000, 1_000_000, 100_000, key="tgt_value")
-    tgt_rate = tgt_c2.slider("Expected annual return (%)", 0.0, 30.0, 8.0, 0.5, key="tgt_rate") / 100
-    tgt_years = tgt_c3.slider("Years to target", 1, 30, 10, key="tgt_years")
+    tgt_value = tgt_c1.number_input("Target net worth (SGD)", 100_000, 100_000_000, 5_000_000, 100_000, key="tgt_value")
+    tgt_rate = tgt_c2.slider("Expected annual return (%)", 0.0, 30.0, 6.0, 0.5, key="tgt_rate") / 100
+    tgt_years = tgt_c3.slider("Years to target", 1, 30, 30, key="tgt_years")
 
     req = required_monthly_contribution(net_worth, float(tgt_value), tgt_rate, tgt_years)
     if req is not None:
@@ -421,6 +445,81 @@ def overview_tab():
         st.success("You've already reached this target!")
     else:
         st.info("Adjust the parameters above.")
+
+    # --- Annual milestone chart ------------------------------------------
+    monthly_contribution_for_milestones = req if req is not None else 0.0
+    monthly_proj = project_growth(net_worth, tgt_rate, tgt_years, monthly_contribution_for_milestones)
+
+    today_date = datetime.today()
+    current_year = today_date.year
+    months_to_year_end = 12 - today_date.month  # months from now to Dec of this year
+    if months_to_year_end == 0:
+        months_to_year_end = 12
+
+    milestones = []
+    for y in range(tgt_years + 1):
+        year = current_year + y
+        m = y * 12 + months_to_year_end
+        if m > tgt_years * 12:
+            milestones.append({"year": year, "target": float(tgt_value)})
+            break
+        row = monthly_proj[monthly_proj["month"] == m]
+        if not row.empty:
+            milestones.append({"year": year, "target": row["value"].iloc[0]})
+
+    milestone_df = pd.DataFrame(milestones)
+
+    if not milestone_df.empty:
+        st.subheader("Annual Net Worth Milestones")
+
+        end_of_current_year_target = milestone_df[milestone_df["year"] == current_year]["target"].values
+        end_of_current_year_target = float(end_of_current_year_target[0]) if len(end_of_current_year_target) else None
+
+        bar_colors = [
+            "#FF9800" if yr == current_year else "#2196F3"
+            for yr in milestone_df["year"]
+        ]
+
+        fig_ms = go.Figure()
+        fig_ms.add_trace(go.Bar(
+            x=milestone_df["year"],
+            y=milestone_df["target"],
+            marker_color=bar_colors,
+            name="Year-end Target",
+            hovertemplate="%{x}: $%{y:,.0f}<extra></extra>",
+        ))
+
+        # Current net worth marker on the current-year bar
+        if end_of_current_year_target is not None:
+            fig_ms.add_trace(go.Scatter(
+                x=[current_year],
+                y=[net_worth],
+                mode="markers+text",
+                marker=dict(color="#E91E63", size=12, symbol="diamond"),
+                text=[f"Now: ${net_worth:,.0f}" if not hidden else "Now"],
+                textposition="top center",
+                name="Current Net Worth",
+                hovertemplate=f"Current: ${net_worth:,.0f}<extra></extra>",
+            ))
+
+        fig_ms.update_layout(
+            xaxis=dict(title="Year", tickmode="linear", dtick=1 if tgt_years <= 15 else 2),
+            yaxis=dict(title="SGD", visible=not hidden),
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig_ms, width="stretch")
+
+        if end_of_current_year_target is not None:
+            gap = end_of_current_year_target - net_worth
+            if gap > 0:
+                st.subheader(
+                    f"End-of-{current_year} target: ${end_of_current_year_target:,.0f} · \n"
+                    f"Current: {net_worth:,.0f} · \n"
+                    f"Gap: ${gap:,.0f}"
+                )
+            else:
+                st.caption(f"You are already ahead of your end-of-{current_year} milestone!")
 
 
 with tab_overview:

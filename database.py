@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -259,6 +259,14 @@ def save_crypto_holdings(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
             (symbol, float(row.get("quantity") or 0), float(row.get("manual_price_sgd") or 0)),
         )
     conn.commit()
+
+
+def has_snapshot_today(conn: sqlite3.Connection) -> bool:
+    today = date.today().isoformat()
+    row = conn.execute(
+        "SELECT 1 FROM snapshots WHERE date = ? LIMIT 1", (today,)
+    ).fetchone()
+    return row is not None
 
 
 def get_last_usdsgd_rate(conn: sqlite3.Connection) -> float | None:
