@@ -9,7 +9,6 @@ from database import (
     get_bank_accounts,
     get_cdp_holdings,
     get_last_usdsgd_rate,
-    get_latest_snapshot_date,
     get_snapshots,
     init_db,
     save_bank_account_snapshot,
@@ -92,87 +91,77 @@ def _compute_bank_totals_sgd(conn):
 
 if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     today = date.today().isoformat()
-    tiger_done = get_latest_snapshot_date(conn, broker="tiger") == today
-    moomoo_done = get_latest_snapshot_date(conn, broker="moomoo") == today
-    cdp_done = get_latest_snapshot_date(conn, broker="cdp") == today
+    with st.sidebar.status("Capturing net worth snapshot...", expanded=True) as status:
+        errors = []
 
-    if tiger_done and moomoo_done and cdp_done:
-        st.sidebar.warning("Already captured today.")
-    else:
-        with st.sidebar.status("Capturing net worth snapshot...", expanded=True) as status:
-            errors = []
+        try:
+            status.write("Fetching Tiger Brokers...")
+            snapshot, positions = tiger_capture_snapshot(TIGER_ACCOUNT)
+            save_snapshot(conn, snapshot, positions, broker="tiger")
+            status.write(f"Tiger: SGD {snapshot['total_sgd']:,.2f}")
+        except Exception as exc:
+            errors.append(f"Tiger: {exc}")
 
-            try:
-                if not tiger_done:
-                    status.write("Fetching Tiger Brokers...")
-                    snapshot, positions = tiger_capture_snapshot(TIGER_ACCOUNT)
-                    save_snapshot(conn, snapshot, positions, broker="tiger")
-                    status.write(f"Tiger: SGD {snapshot['total_sgd']:,.2f}")
-            except Exception as exc:
-                errors.append(f"Tiger: {exc}")
+        try:
+            status.write("Fetching MooMoo...")
+            snapshot, positions = moomoo_capture_snapshot()
+            save_snapshot(conn, snapshot, positions, broker="moomoo")
+            status.write(f"MooMoo: SGD {snapshot['total_sgd']:,.2f}")
+        except Exception as exc:
+            errors.append(f"MooMoo: {exc}")
 
-            try:
-                if not moomoo_done:
-                    status.write("Fetching MooMoo...")
-                    snapshot, positions = moomoo_capture_snapshot()
-                    save_snapshot(conn, snapshot, positions, broker="moomoo")
-                    status.write(f"MooMoo: SGD {snapshot['total_sgd']:,.2f}")
-            except Exception as exc:
-                errors.append(f"MooMoo: {exc}")
-
-            try:
-                if not cdp_done:
-                    status.write("Fetching CDP (SGX) prices...")
-                    cdp_df = get_cdp_holdings(conn)
-                    if not cdp_df.empty:
-                        symbols = cdp_df["symbol"].str.upper().tolist()
-                        prices = get_sgx_prices(symbols)
-                        cdp_positions = []
-                        cdp_total = 0.0
-                        for _, row in cdp_df.iterrows():
-                            sym = str(row["symbol"]).upper()
-                            qty = float(row["quantity"] or 0)
-                            price = prices.get(sym, 0.0)
-                            value = qty * price
-                            cdp_total += value
-                            cdp_positions.append({
-                                "symbol": sym,
-                                "quantity": qty,
-                                "avg_cost": None,
-                                "market_price": price,
-                                "market_value": value,
-                                "currency": "SGD",
-                                "market_value_sgd": value,
-                            })
-                        usdsgd = get_last_usdsgd_rate(conn) or 1.0
-                        cdp_snapshot = {
-                            "captured_at": datetime.now().isoformat(),
-                            "date": today,
-                            "total_sgd": cdp_total,
-                            "cash_sgd": 0.0,
-                            "equities_sgd": cdp_total,
-                            "usdsgd_rate": usdsgd,
-                        }
-                        save_snapshot(conn, cdp_snapshot, cdp_positions, broker="cdp")
-                        status.write(f"CDP: SGD {cdp_total:,.2f}")
-                    else:
-                        status.write("CDP: no holdings, skipping")
-            except Exception as exc:
-                errors.append(f"CDP: {exc}")
-
-            try:
-                status.write("Saving bank account snapshot...")
-                cash_sgd, fd_sgd, loan_sgd, bank_total = _compute_bank_totals_sgd(conn)
-                save_bank_account_snapshot(conn, today, bank_total, cash_sgd, fd_sgd, loan_sgd)
-                status.write(f"Banks: SGD {bank_total:,.2f}")
-            except Exception as exc:
-                errors.append(f"Banks: {exc}")
-
-            if errors:
-                status.update(label="Completed with errors: " + "; ".join(errors), state="error")
+        try:
+            status.write("Fetching CDP (SGX) prices...")
+            cdp_df = get_cdp_holdings(conn)
+            if not cdp_df.empty:
+                symbols = cdp_df["symbol"].str.upper().tolist()
+                prices = get_sgx_prices(symbols)
+                cdp_positions = []
+                cdp_total = 0.0
+                for _, row in cdp_df.iterrows():
+                    sym = str(row["symbol"]).upper()
+                    qty = float(row["quantity"] or 0)
+                    price = prices.get(sym, 0.0)
+                    value = qty * price
+                    cdp_total += value
+                    cdp_positions.append({
+                        "symbol": sym,
+                        "quantity": qty,
+                        "avg_cost": None,
+                        "market_price": price,
+                        "market_value": value,
+                        "currency": "SGD",
+                        "market_value_sgd": value,
+                    })
+                usdsgd = get_last_usdsgd_rate(conn) or 1.0
+                cdp_snapshot = {
+                    "captured_at": datetime.now().isoformat(),
+                    "date": today,
+                    "total_sgd": cdp_total,
+                    "cash_sgd": 0.0,
+                    "equities_sgd": cdp_total,
+                    "usdsgd_rate": usdsgd,
+                }
+                save_snapshot(conn, cdp_snapshot, cdp_positions, broker="cdp")
+                status.write(f"CDP: SGD {cdp_total:,.2f}")
             else:
-                status.update(label="Saved successfully", state="complete")
-            st.rerun()
+                status.write("CDP: no holdings, skipping")
+        except Exception as exc:
+            errors.append(f"CDP: {exc}")
+
+        try:
+            status.write("Saving bank account snapshot...")
+            cash_sgd, fd_sgd, loan_sgd, bank_total = _compute_bank_totals_sgd(conn)
+            save_bank_account_snapshot(conn, today, bank_total, cash_sgd, fd_sgd, loan_sgd)
+            status.write(f"Banks: SGD {bank_total:,.2f}")
+        except Exception as exc:
+            errors.append(f"Banks: {exc}")
+
+        if errors:
+            status.update(label="Completed with errors: " + "; ".join(errors), state="error")
+        else:
+            status.update(label="Saved successfully", state="complete")
+        st.rerun()
 
 # ---------------------------------------------------------------------------
 # Live data fetch (shared by Overview and Holdings)

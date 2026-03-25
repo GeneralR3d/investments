@@ -144,17 +144,24 @@ def save_bank_account_snapshot(
 def get_combined_daily_totals(conn: sqlite3.Connection) -> pd.DataFrame:
     return pd.read_sql_query(
         """
-        SELECT s.date,
-               SUM(s.total_sgd) + COALESCE(b.total_sgd, 0)    AS net_worth_sgd,
-               SUM(s.total_sgd)                                AS broker_total_sgd,
-               SUM(s.cash_sgd)                                 AS cash_sgd,
-               SUM(s.equities_sgd)                             AS equities_sgd,
-               AVG(s.usdsgd_rate)                              AS usdsgd_rate,
+        WITH latest AS (
+            SELECT * FROM snapshots s1
+            WHERE captured_at = (
+                SELECT MAX(captured_at) FROM snapshots s2
+                WHERE s2.date = s1.date AND s2.broker = s1.broker
+            )
+        )
+        SELECT l.date,
+               SUM(l.total_sgd) + COALESCE(b.total_sgd, 0)    AS net_worth_sgd,
+               SUM(l.total_sgd)                                AS broker_total_sgd,
+               SUM(l.cash_sgd)                                 AS cash_sgd,
+               SUM(l.equities_sgd)                             AS equities_sgd,
+               AVG(l.usdsgd_rate)                              AS usdsgd_rate,
                COALESCE(b.total_sgd, 0)                        AS bank_total_sgd
-        FROM snapshots s
-        LEFT JOIN bank_account_snapshots b ON s.date = b.date
-        GROUP BY s.date
-        ORDER BY s.date ASC
+        FROM latest l
+        LEFT JOIN bank_account_snapshots b ON l.date = b.date
+        GROUP BY l.date
+        ORDER BY l.date ASC
         """,
         conn,
     )

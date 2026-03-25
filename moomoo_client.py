@@ -17,12 +17,12 @@ _MARKETS = [
 ]
 
 
-def _open_ctx() -> OpenSecTradeContext:
+def _open_ctx(market=TrdMarket.NONE, security_firm=SECURITY_FIRM) -> OpenSecTradeContext:
     return OpenSecTradeContext(
-        filter_trdmarket=TrdMarket.NONE,
+        filter_trdmarket=market,
+        security_firm=security_firm,
         host=MOOMOO_HOST,
         port=MOOMOO_PORT,
-        security_firm=SECURITY_FIRM,
     )
 
 
@@ -38,15 +38,6 @@ def get_fx_rates() -> dict:
     except Exception as exc:
         print(f"Warning: could not fetch FX rates ({exc}), using fallback {FALLBACK_RATES}")
         return FALLBACK_RATES
-
-
-def _open_ctx(market, security_firm) -> OpenSecTradeContext:
-    return OpenSecTradeContext(
-        filter_trdmarket=market,
-        security_firm=security_firm,
-        host=MOOMOO_HOST,
-        port=MOOMOO_PORT,
-    )
 
 
 def get_sgx_prices(symbols: list[str]) -> dict[str, float]:
@@ -77,64 +68,6 @@ def _get_real_acc_ids() -> list[int]:
     return [int(v) for v in real["acc_id"].tolist()]
 
 
-def _get_positions(trd_ctx: OpenSecTradeContext, acc_id: int) -> list[dict]:
-    ret, data = trd_ctx.position_list_query(trd_env=TrdEnv.REAL, acc_id=acc_id)
-    if ret != RET_OK or data.empty:
-        return []
-    result = []
-    for market, firm in _MARKETS:
-        with _open_ctx(market, firm) as ctx:
-            ret, data = ctx.position_list_query(trd_env=TrdEnv.REAL)
-            if ret != RET_OK:
-                raise RuntimeError(f"position_list_query failed: {data}")
-            if data.empty:
-                continue
-            for _, row in data.iterrows():
-                symbol = str(row["code"]).split(".", 1)[-1]
-                result.append({
-                    "symbol": symbol,
-                    "quantity": float(row.get("qty", 0) or 0),
-                    "avg_cost": float(row.get("cost_price", 0) or 0),
-                    "market_price": float(row.get("last_price", 0) or 0),
-                    "market_value": float(row.get("market_val", 0) or 0),
-                    "currency": str(row.get("currency", "USD")),
-                })
-    return result
-
-
-def capture_snapshot() -> tuple[dict, list[dict]]:
-    usdsgd = get_usdsgd_rate()
-    positions = []
-    cash_sgd = 0.0
-    cash_usd = 0.0
-
-    for market, firm in _MARKETS:
-        with _open_ctx(market, firm) as ctx:
-            ret, data = ctx.position_list_query(trd_env=TrdEnv.REAL)
-            if ret != RET_OK:
-                raise RuntimeError(f"position_list_query failed: {data}")
-            if not data.empty:
-                for _, row in data.iterrows():
-                    symbol = str(row["code"]).split(".", 1)[-1]
-                    positions.append({
-                        "symbol": symbol,
-                        "quantity": float(row.get("qty", 0) or 0),
-                        "avg_cost": float(row.get("cost_price", 0) or 0),
-                        "market_price": float(row.get("last_price", 0) or 0),
-                        "market_value": float(row.get("market_val", 0) or 0),
-                        "currency": str(row.get("currency", "USD")),
-                    })
-
-            ret2, info = ctx.accinfo_query(trd_env=TrdEnv.REAL)
-            if ret2 != RET_OK:
-                raise RuntimeError(f"accinfo_query failed: {info}")
-            for _, row in info.iterrows():
-                currency = str(row.get("currency", "USD"))
-                cash = float(row.get("cash", 0) or 0)
-                if currency == "SGD":
-                    cash_sgd += cash
-                elif currency == "USD":
-                    cash_usd += cash
 def _to_sgd(amount: float, currency: str, rates: dict) -> float:
     if currency == "SGD":
         return amount
@@ -168,6 +101,31 @@ def _fund_position(row, rates: dict) -> dict | None:
     }
 
 
+def _get_positions(trd_ctx: OpenSecTradeContext, acc_id: int) -> list[dict]:
+    ret, data = trd_ctx.position_list_query(trd_env=TrdEnv.REAL, acc_id=acc_id)
+    if ret != RET_OK or data.empty:
+        return []
+    result = []
+    for market, firm in _MARKETS:
+        with _open_ctx(market, firm) as ctx:
+            ret, data = ctx.position_list_query(trd_env=TrdEnv.REAL)
+            if ret != RET_OK:
+                raise RuntimeError(f"position_list_query failed: {data}")
+            if data.empty:
+                continue
+            for _, row in data.iterrows():
+                symbol = str(row["code"]).split(".", 1)[-1]
+                result.append({
+                    "symbol": symbol,
+                    "quantity": float(row.get("qty", 0) or 0),
+                    "avg_cost": float(row.get("cost_price", 0) or 0),
+                    "market_price": float(row.get("last_price", 0) or 0),
+                    "market_value": float(row.get("market_val", 0) or 0),
+                    "currency": str(row.get("currency", "USD")),
+                })
+    return result
+
+
 def capture_snapshot() -> tuple[dict, list[dict]]:
     rates = get_fx_rates()
     acc_ids = _get_real_acc_ids()
@@ -193,7 +151,6 @@ def capture_snapshot() -> tuple[dict, list[dict]]:
                 if fund_pos:
                     all_positions.append(fund_pos)
 
-    total_cash_sgd = cash_sgd + cash_usd * usdsgd
     equities_sgd = 0.0
     for pos in all_positions:
         pos["market_value_sgd"] = _to_sgd(pos["market_value"], pos["currency"], rates)
