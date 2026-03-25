@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 import plotly.express as px
@@ -65,6 +65,13 @@ if st.sidebar.button("Log out", width='stretch'):
 
 st.sidebar.divider()
 
+_hidden = st.session_state.get("hide_amounts", False)
+if st.sidebar.button("👁 Show amounts" if _hidden else "👁 Hide amounts", width='stretch'):
+    st.session_state["hide_amounts"] = not _hidden
+    st.rerun()
+
+st.sidebar.divider()
+
 if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     today = date.today().isoformat()
     tiger_done = get_latest_snapshot_date(conn, broker="tiger") == today
@@ -118,9 +125,13 @@ def overview_tab():
 
     latest = df.iloc[-1]
     prev = df.iloc[-2] if len(df) > 1 else None
+    hidden = st.session_state.get("hide_amounts", False)
+
+    def mask(val):
+        return "****" if hidden else val
 
     def delta(col):
-        if prev is None:
+        if hidden or prev is None:
             return None
         return f"{latest[col] - prev[col]:+,.0f}"
 
@@ -143,12 +154,16 @@ def overview_tab():
     net_worth = latest["total_sgd"] + bank_total_sgd
 
     col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Net Worth (SGD)", f"${net_worth:,.0f}")
-    col2.metric("Tiger Portfolio", f"${latest['total_sgd']:,.0f}", delta("total_sgd"))
-    col3.metric("Cash (Tiger)", f"${latest['cash_sgd']:,.0f}", delta("cash_sgd"))
-    col4.metric("Equities (Tiger)", f"${latest['equities_sgd']:,.0f}", delta("equities_sgd"))
-    col5.metric("Bank Accounts", f"${bank_total_sgd:,.0f}")
+    col1.metric("Net Worth (SGD)", mask(f"${net_worth:,.0f}"))
+    col2.metric("Tiger Portfolio", mask(f"${latest['total_sgd']:,.0f}"), delta("total_sgd"))
+    col3.metric("Cash (Tiger)", mask(f"${latest['cash_sgd']:,.0f}"), delta("cash_sgd"))
+    col4.metric("Equities (Tiger)", mask(f"${latest['equities_sgd']:,.0f}"), delta("equities_sgd"))
+    col5.metric("Bank Accounts", mask(f"${bank_total_sgd:,.0f}"))
     st.caption("Combined across Tiger Brokers and MooMoo")
+
+    if hidden:
+        st.info("Charts hidden. Click **Show amounts** in the sidebar to reveal.")
+        return
 
     st.subheader("Total Portfolio Value Over Time")
     fig_line = px.line(
@@ -184,32 +199,26 @@ with tab_overview:
 
 
 # --- Holdings (live) --------------------------------------------------------
-with tab_holdings:
-    st.subheader("Current Holdings")
-
-    for key in ["tiger_holdings", "tiger_holdings_error", "moomoo_holdings", "moomoo_holdings_error"]:
-        if key not in st.session_state:
-            st.session_state[key] = None
-
+@st.fragment(run_every=30)
+def broker_holdings_fragment():
     col_tiger, col_moomoo = st.columns(2)
 
     with col_tiger:
         st.markdown("**Tiger Brokers**")
-        if st.button("Refresh Tiger Holdings", width='content'):
-            with st.spinner("Fetching live positions from Tiger..."):
-                try:
-                    config = get_client_config()
-                    trade_client = TradeClient(config)
-                    st.session_state.tiger_holdings = get_positions(trade_client, TIGER_ACCOUNT)
-                    st.session_state.tiger_holdings_error = None
-                except Exception as exc:
-                    st.session_state.tiger_holdings = None
-                    st.session_state.tiger_holdings_error = str(exc)
+        with st.spinner("Fetching Tiger positions..."):
+            try:
+                config = get_client_config()
+                trade_client = TradeClient(config)
+                st.session_state["tiger_holdings"] = get_positions(trade_client, TIGER_ACCOUNT)
+                st.session_state["tiger_holdings_error"] = None
+            except Exception as exc:
+                st.session_state["tiger_holdings"] = None
+                st.session_state["tiger_holdings_error"] = str(exc)
 
-        if st.session_state.tiger_holdings_error:
-            st.error(f"Could not fetch holdings: {st.session_state.tiger_holdings_error}")
-        elif st.session_state.tiger_holdings is not None:
-            positions = st.session_state.tiger_holdings
+        if st.session_state.get("tiger_holdings_error"):
+            st.error(f"Could not fetch holdings: {st.session_state['tiger_holdings_error']}")
+        elif st.session_state.get("tiger_holdings") is not None:
+            positions = st.session_state["tiger_holdings"]
             if positions:
                 pos_df = pd.DataFrame(positions)[
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
@@ -218,24 +227,21 @@ with tab_holdings:
                 st.dataframe(pos_df, width='stretch', hide_index=True)
             else:
                 st.info("No open positions found.")
-        else:
-            st.caption("Click **Refresh Tiger Holdings** to load live positions.")
 
     with col_moomoo:
         st.markdown("**MooMoo (Futu)**")
-        if st.button("Refresh MooMoo Holdings", width='content'):
-            with st.spinner("Fetching live positions from MooMoo..."):
-                try:
-                    st.session_state.moomoo_holdings = moomoo_get_positions_live()
-                    st.session_state.moomoo_holdings_error = None
-                except Exception as exc:
-                    st.session_state.moomoo_holdings = None
-                    st.session_state.moomoo_holdings_error = str(exc)
+        with st.spinner("Fetching MooMoo positions..."):
+            try:
+                st.session_state["moomoo_holdings"] = moomoo_get_positions_live()
+                st.session_state["moomoo_holdings_error"] = None
+            except Exception as exc:
+                st.session_state["moomoo_holdings"] = None
+                st.session_state["moomoo_holdings_error"] = str(exc)
 
-        if st.session_state.moomoo_holdings_error:
-            st.error(f"Could not fetch holdings: {st.session_state.moomoo_holdings_error}")
-        elif st.session_state.moomoo_holdings is not None:
-            positions = st.session_state.moomoo_holdings
+        if st.session_state.get("moomoo_holdings_error"):
+            st.error(f"Could not fetch holdings: {st.session_state['moomoo_holdings_error']}")
+        elif st.session_state.get("moomoo_holdings") is not None:
+            positions = st.session_state["moomoo_holdings"]
             if positions:
                 pos_df = pd.DataFrame(positions)[
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
@@ -244,8 +250,13 @@ with tab_holdings:
                 st.dataframe(pos_df, width='stretch', hide_index=True)
             else:
                 st.info("No open positions found.")
-        else:
-            st.caption("Click **Refresh MooMoo Holdings** to load live positions.")
+
+    st.caption(f"Auto-refreshes every 30s · Last updated: {datetime.now().strftime('%H:%M:%S')}")
+
+
+with tab_holdings:
+    st.subheader("Current Holdings")
+    broker_holdings_fragment()
 
     st.divider()
     st.markdown("**CDP (SGX)**")

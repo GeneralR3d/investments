@@ -18,7 +18,7 @@ Four-file structure with clear separation of concerns:
 
 - **`database.py`** — SQLite persistence. `init_db()` creates `portfolio.db` in the repo root and returns a connection. Three tables: `snapshots` (one row per broker per captured day, with a `broker` column defaulting to `'tiger'`), `positions` (many rows per snapshot, foreign-keyed to `snapshots.id`), and `bank_accounts` (manually maintained, not tied to snapshots). A migration in `init_db()` adds the `broker` column to existing DBs via `ALTER TABLE`. All monetary values stored in native currency with SGD as the display/aggregation currency. `get_combined_daily_totals()` sums both brokers together per date.
 
-- **`app.py`** — Streamlit UI. Protected by a Google OAuth auth guard (`st.user`); allowed email is read from `.streamlit/secrets.toml` under `[auth]`. The SQLite connection is held in `@st.cache_resource` so it survives reruns. Overview and History tabs are wrapped in `@st.fragment(run_every=30)` for auto-refresh from SQLite every 30 seconds. Holdings tab shows Tiger and MooMoo side by side, each with its own refresh button (manual-only to avoid hammering broker APIs).
+- **`app.py`** — Streamlit UI. Protected by a Google OAuth auth guard (`st.user`); allowed email is read from `.streamlit/secrets.toml` under `[auth]`. The SQLite connection is held in `@st.cache_resource` so it survives reruns. Overview and History tabs are wrapped in `@st.fragment(run_every=30)` for auto-refresh from SQLite every 30 seconds. Holdings tab has a `broker_holdings_fragment()` with `@st.fragment(run_every=30)` that auto-fetches Tiger and MooMoo positions on startup and every 30 seconds. CDP (SGX) section in Holdings is outside the fragment (manual only). Sidebar has a hide/show amounts toggle (`👁 Hide amounts` / `👁 Show amounts`) stored in `st.session_state["hide_amounts"]`; when active, all monetary metrics on the Overview show `****` and charts are hidden.
 
 ## Key design decisions
 
@@ -41,3 +41,9 @@ allowed_email = "you@example.com"
 ```
 
 Futu OpenD must be running locally before MooMoo snapshot capture or Holdings refresh will work.
+
+## Testing
+Always try running `make` to spin up the app for testing. Always test the app. 
+
+## Updates
+Always update the `CLAUDE.md` file when there are changes to the app to keep the AI updated on the latest changes. 
