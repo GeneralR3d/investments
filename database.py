@@ -68,6 +68,14 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             captured_at           TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS crypto_holdings (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol           TEXT NOT NULL,
+            quantity         REAL NOT NULL DEFAULT 0,
+            manual_price_sgd REAL NOT NULL DEFAULT 0
+        )
+    """)
     conn.commit()
     return conn
 
@@ -152,12 +160,16 @@ def get_combined_daily_totals(conn: sqlite3.Connection) -> pd.DataFrame:
             )
         )
         SELECT l.date,
-               SUM(l.total_sgd) + COALESCE(b.total_sgd, 0)    AS net_worth_sgd,
-               SUM(l.total_sgd)                                AS broker_total_sgd,
-               SUM(l.cash_sgd)                                 AS cash_sgd,
-               SUM(l.equities_sgd)                             AS equities_sgd,
-               AVG(l.usdsgd_rate)                              AS usdsgd_rate,
-               COALESCE(b.total_sgd, 0)                        AS bank_total_sgd
+               SUM(CASE WHEN l.broker != 'crypto' THEN l.equities_sgd ELSE 0 END) AS equities_sgd,
+               SUM(CASE WHEN l.broker != 'crypto' THEN l.cash_sgd ELSE 0 END)
+                   + COALESCE(b.total_sgd, 0) AS total_cash_sgd,
+               SUM(CASE WHEN l.broker = 'crypto' THEN l.total_sgd ELSE 0 END) AS crypto_sgd,
+               SUM(CASE WHEN l.broker != 'crypto' THEN l.equities_sgd ELSE 0 END)
+                   + SUM(CASE WHEN l.broker != 'crypto' THEN l.cash_sgd ELSE 0 END)
+                   + COALESCE(b.total_sgd, 0)
+                   + SUM(CASE WHEN l.broker = 'crypto' THEN l.total_sgd ELSE 0 END) AS net_worth_sgd,
+               AVG(l.usdsgd_rate) AS usdsgd_rate,
+               COALESCE(b.total_sgd, 0) AS bank_total_sgd
         FROM latest l
         LEFT JOIN bank_account_snapshots b ON l.date = b.date
         GROUP BY l.date
@@ -222,6 +234,29 @@ def save_cdp_holdings(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
         conn.execute(
             "INSERT INTO cdp_holdings (symbol, quantity) VALUES (?, ?)",
             (symbol, float(row.get("quantity") or 0)),
+        )
+    conn.commit()
+
+
+_CRYPTO_COLS = ["symbol", "quantity", "manual_price_sgd"]
+
+
+def get_crypto_holdings(conn: sqlite3.Connection) -> pd.DataFrame:
+    df = pd.read_sql_query("SELECT * FROM crypto_holdings ORDER BY id ASC", conn)
+    if df.empty:
+        return pd.DataFrame(columns=_CRYPTO_COLS)
+    return df[_CRYPTO_COLS]
+
+
+def save_crypto_holdings(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
+    conn.execute("DELETE FROM crypto_holdings")
+    for _, row in df.iterrows():
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        conn.execute(
+            "INSERT INTO crypto_holdings (symbol, quantity, manual_price_sgd) VALUES (?, ?, ?)",
+            (symbol, float(row.get("quantity") or 0), float(row.get("manual_price_sgd") or 0)),
         )
     conn.commit()
 

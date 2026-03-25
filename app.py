@@ -2,18 +2,26 @@ from datetime import date, datetime
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
+from analytics import (
+    compute_cagr_components,
+    project_growth_range,
+    required_monthly_contribution,
+)
 from database import (
     get_combined_daily_totals,
     get_bank_accounts,
     get_cdp_holdings,
+    get_crypto_holdings,
     get_last_usdsgd_rate,
     get_snapshots,
     init_db,
     save_bank_account_snapshot,
     save_bank_accounts,
     save_cdp_holdings,
+    save_crypto_holdings,
     save_snapshot,
 )
 from moomoo_client import capture_snapshot as moomoo_capture_snapshot
@@ -157,6 +165,27 @@ if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
         except Exception as exc:
             errors.append(f"Banks: {exc}")
 
+        try:
+            status.write("Saving crypto snapshot...")
+            crypto_df = get_crypto_holdings(conn)
+            if not crypto_df.empty:
+                crypto_total = (crypto_df["quantity"].astype(float) * crypto_df["manual_price_sgd"].astype(float)).sum()
+                usdsgd_rate = get_last_usdsgd_rate(conn) or 1.0
+                crypto_snapshot = {
+                    "captured_at": datetime.now().isoformat(),
+                    "date": today,
+                    "total_sgd": crypto_total,
+                    "cash_sgd": 0.0,
+                    "equities_sgd": 0.0,
+                    "usdsgd_rate": usdsgd_rate,
+                }
+                save_snapshot(conn, crypto_snapshot, [], broker="crypto")
+                status.write(f"Crypto: SGD {crypto_total:,.2f}")
+            else:
+                status.write("Crypto: no holdings, skipping")
+        except Exception as exc:
+            errors.append(f"Crypto: {exc}")
+
         if errors:
             status.update(label="Completed with errors: " + "; ".join(errors), state="error")
         else:
@@ -186,13 +215,17 @@ def fetch_live_data():
 
     try:
         accounts = moomoo_get_positions_live()
-        total_sgd = sum(
+        moomoo_eq = sum(
             sum(p["market_value_sgd"] for p in acc["positions"])
-            + (acc["mmf"]["market_value_sgd"] if acc["mmf"] else 0.0)
+            for acc in accounts
+        )
+        moomoo_mmf = sum(
+            acc["mmf"]["market_value_sgd"] if acc["mmf"] else 0.0
             for acc in accounts
         )
         st.session_state["moomoo_accounts"] = accounts
-        st.session_state["moomoo_equities_sgd"] = total_sgd
+        st.session_state["moomoo_equities_sgd"] = moomoo_eq
+        st.session_state["moomoo_mmf_sgd"] = moomoo_mmf
         st.session_state["moomoo_holdings_error"] = None
     except Exception as exc:
         st.session_state["moomoo_holdings_error"] = str(exc)
@@ -213,6 +246,14 @@ def fetch_live_data():
     else:
         st.session_state["cdp_equities_sgd"] = 0.0
 
+    crypto_df = get_crypto_holdings(conn)
+    if not crypto_df.empty:
+        st.session_state["crypto_total_sgd"] = (
+            crypto_df["quantity"].astype(float) * crypto_df["manual_price_sgd"].astype(float)
+        ).sum()
+    else:
+        st.session_state["crypto_total_sgd"] = 0.0
+
     st.session_state["live_data_updated_at"] = datetime.now().strftime("%H:%M:%S")
 
 
@@ -221,7 +262,7 @@ def fetch_live_data():
 # ---------------------------------------------------------------------------
 st.title("Investment Portfolio")
 fetch_live_data()
-tab_overview, tab_holdings, tab_history, tab_banks = st.tabs(["Overview", "Holdings", "History", "Bank Accounts"])
+tab_overview, tab_equities, tab_cash, tab_crypto, tab_history = st.tabs(["Overview", "Equities", "Cash", "Crypto", "History"])
 
 
 # --- Overview ---------------------------------------------------------------
@@ -238,7 +279,8 @@ def overview_tab():
     cdp_eq = st.session_state.get("cdp_equities_sgd") or 0.0
     total_equities = tiger_eq + moomoo_eq + cdp_eq
 
-    # Bank accounts total in SGD
+    # Cash = bank accounts + MooMoo MMF
+    moomoo_mmf = st.session_state.get("moomoo_mmf_sgd") or 0.0
     ba_df = get_bank_accounts(conn)
     usdsgd = get_last_usdsgd_rate(conn) or 1.0
     if ba_df.empty:
@@ -253,15 +295,26 @@ def overview_tab():
             lambda r: r["subtotal"] * usdsgd if r["currency"] == "USD" else r["subtotal"], axis=1
         )
         bank_total_sgd = ba_df["subtotal_sgd"].sum()
+    total_cash = bank_total_sgd + moomoo_mmf
 
-    net_worth = total_equities + bank_total_sgd
+    # Crypto
+    crypto_total = st.session_state.get("crypto_total_sgd") or 0.0
 
-    col1, col2, col3, col4, col5 = st.columns(5)
+    net_worth = total_cash + total_equities + crypto_total
+
+    # Metrics row: Net Worth, Cash, Equities, Crypto
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("Net Worth (SGD)", mask(f"${net_worth:,.0f}"))
-    col2.metric("Tiger Equities", mask(f"${tiger_eq:,.0f}"))
-    col3.metric("MooMoo Equities", mask(f"${moomoo_eq:,.0f}"))
-    col4.metric("CDP Equities", mask(f"${cdp_eq:,.0f}"))
-    col5.metric("Bank Accounts", mask(f"${bank_total_sgd:,.0f}"))
+    col2.metric("Cash (SGD)", mask(f"${total_cash:,.0f}"))
+    col3.metric("Equities (SGD)", mask(f"${total_equities:,.0f}"))
+    col4.metric("Crypto (SGD)", mask(f"${crypto_total:,.0f}"))
+
+    # Cash-to-equity ratio
+    if total_equities > 0:
+        ratio = total_cash / total_equities
+        st.caption(f"Cash-to-Equity Ratio: **{ratio:.1%}**")
+    else:
+        st.caption("Cash-to-Equity Ratio: **N/A**")
 
     updated_at = st.session_state.get("live_data_updated_at", "—")
     st.caption(f"Live data · Last updated: {updated_at}")
@@ -275,36 +328,92 @@ def overview_tab():
         return
 
     st.subheader("Net Worth Over Time")
-    fig_line = px.line(
-        df,
-        x="date",
-        y="net_worth_sgd",
-        markers=True,
-        labels={"date": "Date", "net_worth_sgd": "Net Worth (SGD)"},
-    )
-    fig_line.update_layout(showlegend=False, hovermode="x unified")
+    fig_line = go.Figure()
+    fig_line.add_trace(go.Scatter(x=df["date"], y=df["net_worth_sgd"], mode="lines+markers", name="Net Worth", line=dict(color="#2196F3")))
+    fig_line.add_trace(go.Scatter(x=df["date"], y=df["equities_sgd"], mode="lines+markers", name="Equities", line=dict(color="#FF9800")))
+    fig_line.add_trace(go.Scatter(x=df["date"], y=df["total_cash_sgd"], mode="lines+markers", name="Cash", line=dict(color="#FFD600")))
+    fig_line.add_trace(go.Scatter(x=df["date"], y=df["crypto_sgd"], mode="lines+markers", name="Crypto", line=dict(color="#E91E63")))
+    fig_line.update_layout(hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
     st.plotly_chart(fig_line, width='stretch')
 
     st.subheader("Breakdown Over Time")
     fig_bar = px.bar(
         df,
         x="date",
-        y=["bank_total_sgd", "cash_sgd", "equities_sgd"],
+        y=["total_cash_sgd", "equities_sgd", "crypto_sgd"],
         barmode="stack",
         labels={"date": "Date", "value": "Value (SGD)", "variable": ""},
         color_discrete_map={
-            "bank_total_sgd": "#FF9800",
-            "cash_sgd": "#4CAF50",
-            "equities_sgd": "#2196F3",
+            "total_cash_sgd": "#FFD600",
+            "equities_sgd": "#FF9800",
+            "crypto_sgd": "#E91E63",
         },
     )
     fig_bar.for_each_trace(
         lambda t: t.update(
-            name={"bank_total_sgd": "Banks", "cash_sgd": "Cash", "equities_sgd": "Equities"}.get(t.name, t.name)
+            name={"total_cash_sgd": "Cash", "equities_sgd": "Equities", "crypto_sgd": "Crypto"}.get(t.name, t.name)
         )
     )
     fig_bar.update_layout(hovermode="x unified")
     st.plotly_chart(fig_bar, width='stretch')
+
+    # --- CAGR ---------------------------------------------------------------
+    cagrs = compute_cagr_components(df)
+    if cagrs["net_worth"] is not None:
+        st.subheader("Annualised Growth (CAGR)")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Net Worth", f"{cagrs['net_worth']:.1%}")
+        c2.metric("Equities", f"{cagrs['equities']:.1%}" if cagrs["equities"] is not None else "N/A")
+        c3.metric("Cash", f"{cagrs['cash']:.1%}" if cagrs["cash"] is not None else "N/A")
+        c4.metric("Crypto", f"{cagrs['crypto']:.1%}" if cagrs["crypto"] is not None else "N/A")
+        st.caption("Compound annual growth rate from first to latest snapshot.")
+
+    # --- Projections --------------------------------------------------------
+    st.subheader("Net Worth Projection")
+    proj_c1, proj_c2, proj_c3 = st.columns(3)
+    proj_rate = proj_c1.slider("Annual growth rate (%)", 0.0, 30.0, 8.0, 0.5, key="proj_rate") / 100
+    proj_years = proj_c2.slider("Years", 1, 30, 10, key="proj_years")
+    proj_contrib = proj_c3.number_input("Monthly contribution (SGD)", 0, 100000, 0, 500, key="proj_contrib")
+
+    proj_df = project_growth_range(net_worth, proj_rate, proj_years, float(proj_contrib))
+
+    fig_proj = go.Figure()
+    fig_proj.add_trace(go.Scatter(
+        x=proj_df["date"], y=proj_df["optimistic"],
+        mode="lines", line=dict(width=0), showlegend=False,
+    ))
+    fig_proj.add_trace(go.Scatter(
+        x=proj_df["date"], y=proj_df["pessimistic"],
+        mode="lines", line=dict(width=0), fill="tonexty",
+        fillcolor="rgba(33,150,243,0.15)", showlegend=False,
+    ))
+    fig_proj.add_trace(go.Scatter(
+        x=proj_df["date"], y=proj_df["base"],
+        mode="lines", name="Projected",
+        line=dict(color="#2196F3", width=2),
+    ))
+    fig_proj.update_layout(
+        yaxis_title="SGD",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
+    st.plotly_chart(fig_proj, width='stretch')
+    st.caption("Shaded band = ±3 pp around the selected growth rate.")
+
+    # --- Contribution calculator --------------------------------------------
+    st.subheader("Target Contribution Calculator")
+    tgt_c1, tgt_c2, tgt_c3 = st.columns(3)
+    tgt_value = tgt_c1.number_input("Target net worth (SGD)", 100_000, 100_000_000, 1_000_000, 100_000, key="tgt_value")
+    tgt_rate = tgt_c2.slider("Expected annual return (%)", 0.0, 30.0, 8.0, 0.5, key="tgt_rate") / 100
+    tgt_years = tgt_c3.slider("Years to target", 1, 30, 10, key="tgt_years")
+
+    req = required_monthly_contribution(net_worth, float(tgt_value), tgt_rate, tgt_years)
+    if req is not None:
+        st.metric("Required Monthly Contribution (SGD)", f"${req:,.0f}")
+    elif tgt_value <= net_worth:
+        st.success("You've already reached this target!")
+    else:
+        st.info("Adjust the parameters above.")
 
 
 with tab_overview:
@@ -359,13 +468,7 @@ def broker_holdings_fragment():
                         moomoo_total_sgd += pos_df["Value (SGD)"].sum()
                     else:
                         st.info("No equity positions.")
-                    mmf = acc["mmf"]
-                    if mmf:
-                        st.markdown("**Money Market Funds**")
-                        mmf_sgd = mmf["market_value_sgd"]
-                        st.metric("MMF (SGD)", f"${mmf_sgd:,.2f}")
-                        moomoo_total_sgd += mmf_sgd
-                st.metric("MooMoo Total (SGD)", f"${moomoo_total_sgd:,.2f}")
+                st.metric("MooMoo Equities Total (SGD)", f"${moomoo_total_sgd:,.2f}")
             else:
                 st.info("No accounts found.")
         else:
@@ -375,7 +478,7 @@ def broker_holdings_fragment():
     st.caption(f"Auto-refreshes every 30s · Last updated: {updated_at}")
 
 
-with tab_holdings:
+with tab_equities:
     st.subheader("Current Holdings")
     broker_holdings_fragment()
 
@@ -433,6 +536,59 @@ with tab_holdings:
             st.info("CDP prices loading... (auto-refreshes every 30s)")
 
 
+# --- Crypto -----------------------------------------------------------------
+with tab_crypto:
+    st.subheader("Crypto")
+
+    crypto_df = get_crypto_holdings(conn)
+
+    edited_crypto = st.data_editor(
+        crypto_df,
+        column_config={
+            "symbol": st.column_config.TextColumn("Symbol", required=True, width="small"),
+            "quantity": st.column_config.NumberColumn("Quantity", min_value=0, format="%.6f", width="small"),
+            "manual_price_sgd": st.column_config.NumberColumn("Price (SGD)", min_value=0, format="%.2f", width="small"),
+        },
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        key="crypto_editor",
+    )
+
+    if st.button("Save Crypto Holdings", type="primary"):
+        save_crypto_holdings(conn, edited_crypto)
+        st.success("Saved.")
+        st.rerun()
+
+    if not crypto_df.empty:
+        crypto_rows = []
+        total_crypto_sgd = 0.0
+        for _, row in crypto_df.iterrows():
+            sym = str(row["symbol"]).upper()
+            qty = float(row["quantity"] or 0)
+            price = float(row["manual_price_sgd"] or 0)
+            value = qty * price
+            total_crypto_sgd += value
+            crypto_rows.append({
+                "Symbol": sym,
+                "Quantity": qty,
+                "Price (SGD)": price,
+                "Value (SGD)": value,
+            })
+        crypto_val_df = pd.DataFrame(crypto_rows)
+        st.dataframe(
+            crypto_val_df,
+            column_config={
+                "Quantity": st.column_config.NumberColumn("Quantity", format="%.6f"),
+                "Price (SGD)": st.column_config.NumberColumn("Price (SGD)", format="%.2f"),
+                "Value (SGD)": st.column_config.NumberColumn("Value (SGD)", format="%.2f"),
+            },
+            width="stretch",
+            hide_index=True,
+        )
+        st.metric("Crypto Total (SGD)", f"${total_crypto_sgd:,.2f}")
+
+
 # --- History ----------------------------------------------------------------
 @st.fragment(run_every=30)
 def history_tab():
@@ -455,11 +611,34 @@ with tab_history:
     history_tab()
 
 
-# --- Bank Accounts ----------------------------------------------------------
-with tab_banks:
-    st.subheader("Bank Accounts")
+# --- Cash -------------------------------------------------------------------
+with tab_cash:
+    # MMF + Bank Accounts grand total at top
+    moomoo_mmf_val = st.session_state.get("moomoo_mmf_sgd") or 0.0
 
     ba_df = get_bank_accounts(conn)
+    usdsgd_cash_tab = get_last_usdsgd_rate(conn) or 1.0
+    if ba_df.empty:
+        bank_total_cash_tab = 0.0
+    else:
+        ba_tmp = ba_df.copy()
+        for c in ["cash", "fixed_deposits", "outstanding_loans"]:
+            ba_tmp[c] = ba_tmp[c].fillna(0).astype(float)
+        ba_tmp["subtotal"] = ba_tmp["cash"] + ba_tmp["fixed_deposits"] - ba_tmp["outstanding_loans"]
+        ba_tmp["subtotal_sgd"] = ba_tmp.apply(
+            lambda r: r["subtotal"] * usdsgd_cash_tab if r["currency"] == "USD" else r["subtotal"], axis=1
+        )
+        bank_total_cash_tab = ba_tmp["subtotal_sgd"].sum()
+
+    grand_cash_total = bank_total_cash_tab + moomoo_mmf_val
+    st.metric("Total Cash (SGD)", f"${grand_cash_total:,.0f}")
+
+    st.divider()
+    st.markdown("**Money Market Funds (MooMoo)**")
+    st.metric("MMF (SGD)", f"${moomoo_mmf_val:,.2f}")
+
+    st.divider()
+    st.markdown("**Bank Accounts**")
 
     edited_ba = st.data_editor(
         ba_df,
@@ -519,7 +698,7 @@ with tab_banks:
         )
 
         rate_note = f" (USD converted at {usdsgd:.4f})" if has_usd and usdsgd else ""
-        st.metric("Grand Total (SGD)", f"${grand_total:,.2f}", help=f"Sum of all account totals in SGD{rate_note}")
+        st.metric("Bank Accounts Total (SGD)", f"${grand_total:,.2f}", help=f"Sum of all account totals in SGD{rate_note}")
 
     if st.button("Save Changes", type="primary"):
         save_bank_accounts(conn, edited_ba if not edited_ba.empty else ba_df)

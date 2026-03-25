@@ -154,7 +154,10 @@ def capture_snapshot() -> tuple[dict, list[dict]]:
     equities_sgd = 0.0
     for pos in all_positions:
         pos["market_value_sgd"] = _to_sgd(pos["market_value"], pos["currency"], rates)
-        equities_sgd += pos["market_value_sgd"]
+        if pos["symbol"] != "MMF":
+            equities_sgd += pos["market_value_sgd"]
+        else:
+            total_cash_sgd += pos["market_value_sgd"]
 
     now = datetime.now()
     snapshot = {
