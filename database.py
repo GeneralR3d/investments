@@ -7,7 +7,7 @@ DB_PATH = Path(__file__).parent / "portfolio.db"
 
 
 def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS snapshots (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -47,6 +47,13 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             fixed_deposits    REAL DEFAULT 0,
             outstanding_loans REAL DEFAULT 0,
             currency          TEXT DEFAULT 'SGD'
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS cdp_holdings (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol   TEXT NOT NULL,
+            quantity REAL NOT NULL DEFAULT 0
         )
     """)
     conn.commit()
@@ -145,6 +152,29 @@ def save_bank_accounts(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
                 float(row.get("outstanding_loans") or 0),
                 row.get("currency", "SGD"),
             ),
+        )
+    conn.commit()
+
+
+_CDP_COLS = ["symbol", "quantity"]
+
+
+def get_cdp_holdings(conn: sqlite3.Connection) -> pd.DataFrame:
+    df = pd.read_sql_query("SELECT * FROM cdp_holdings ORDER BY id ASC", conn)
+    if df.empty:
+        return pd.DataFrame(columns=_CDP_COLS)
+    return df[_CDP_COLS]
+
+
+def save_cdp_holdings(conn: sqlite3.Connection, df: pd.DataFrame) -> None:
+    conn.execute("DELETE FROM cdp_holdings")
+    for _, row in df.iterrows():
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        conn.execute(
+            "INSERT INTO cdp_holdings (symbol, quantity) VALUES (?, ?)",
+            (symbol, float(row.get("quantity") or 0)),
         )
     conn.commit()
 

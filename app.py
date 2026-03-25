@@ -7,11 +7,13 @@ import streamlit as st
 from database import (
     get_combined_daily_totals,
     get_bank_accounts,
+    get_cdp_holdings,
     get_last_usdsgd_rate,
     get_latest_snapshot_date,
     get_snapshots,
     init_db,
     save_bank_accounts,
+    save_cdp_holdings,
     save_snapshot,
 )
 from moomoo_client import capture_snapshot as moomoo_capture_snapshot
@@ -19,6 +21,7 @@ from moomoo_client import get_positions_live as moomoo_get_positions_live
 from tiger_client import ACCOUNT as TIGER_ACCOUNT
 from tiger_client import capture_snapshot as tiger_capture_snapshot
 from tiger_client import get_client_config, get_positions
+from moomoo_client import get_sgx_prices
 from tigeropen.trade.trade_client import TradeClient
 
 BANKS = ["DBS", "OCBC", "UOB", "Wells Fargo", "Bank of America", "SingLife", "Trust Bank", "MariBank"]
@@ -243,6 +246,61 @@ with tab_holdings:
                 st.info("No open positions found.")
         else:
             st.caption("Click **Refresh MooMoo Holdings** to load live positions.")
+
+    st.divider()
+    st.markdown("**CDP (SGX)**")
+
+    cdp_df = get_cdp_holdings(conn)
+
+    edited_cdp = st.data_editor(
+        cdp_df,
+        column_config={
+            "symbol": st.column_config.TextColumn("Symbol (SGX)", required=True, width="small"),
+            "quantity": st.column_config.NumberColumn("Quantity", min_value=0, step=1, format="%d", width="small"),
+        },
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        key="cdp_editor",
+    )
+
+    if st.button("Save CDP Holdings", type="primary"):
+        save_cdp_holdings(conn, edited_cdp)
+        st.success("Saved.")
+        st.rerun()
+
+    if not cdp_df.empty:
+        symbols = cdp_df["symbol"].str.upper().tolist()
+        with st.spinner("Fetching SGX prices from Tiger..."):
+            try:
+                prices = get_sgx_prices(symbols)
+                rows = []
+                total_cdp_sgd = 0.0
+                for _, row in cdp_df.iterrows():
+                    sym = str(row["symbol"]).upper()
+                    qty = float(row["quantity"] or 0)
+                    price = prices.get(sym, 0.0)
+                    value = qty * price
+                    total_cdp_sgd += value
+                    rows.append({
+                        "Symbol": sym,
+                        "Quantity": int(qty),
+                        "Price (SGD)": price,
+                        "Value (SGD)": value,
+                    })
+                val_df = pd.DataFrame(rows)
+                st.dataframe(
+                    val_df,
+                    column_config={
+                        "Price (SGD)": st.column_config.NumberColumn("Price (SGD)", format="%.4f"),
+                        "Value (SGD)": st.column_config.NumberColumn("Value (SGD)", format="%.2f"),
+                    },
+                    width="stretch",
+                    hide_index=True,
+                )
+                st.metric("CDP Total (SGD)", f"${total_cdp_sgd:,.2f}")
+            except Exception as exc:
+                st.error(f"Could not fetch SGX prices: {exc}")
 
 
 # --- History ----------------------------------------------------------------

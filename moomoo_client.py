@@ -1,6 +1,7 @@
 from datetime import datetime
 
 import requests
+import yfinance as yf
 from futu import OpenSecTradeContext, RET_OK, SecurityFirm, TrdEnv, TrdMarket
 
 MOOMOO_HOST = "127.0.0.1"
@@ -31,6 +32,24 @@ def _open_ctx(market, security_firm) -> OpenSecTradeContext:
         host=MOOMOO_HOST,
         port=MOOMOO_PORT,
     )
+
+
+def get_sgx_prices(symbols: list[str]) -> dict[str, float]:
+    """Return {symbol: last_price_sgd} for the given SGX tickers via Yahoo Finance."""
+    if not symbols:
+        return {}
+    # Append .SI if not already present
+    yf_tickers = [s if s.upper().endswith(".SI") else f"{s.upper()}.SI" for s in symbols]
+    data = yf.download(yf_tickers, period="2d", auto_adjust=True, progress=False)
+    if data.empty or "Close" not in data:
+        return {}
+    close = data["Close"].iloc[-1]
+    prices: dict[str, float] = {}
+    for sym, yf_ticker in zip(symbols, yf_tickers):
+        price = close.get(yf_ticker, None)
+        if price is not None and not (hasattr(price, "__float__") and __import__("math").isnan(float(price))):
+            prices[sym.upper()] = float(price)
+    return prices
 
 
 def get_positions_live() -> list[dict]:

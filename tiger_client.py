@@ -64,6 +64,7 @@ def get_usdsgd_rate(quote_client: QuoteClient) -> float:
     return sgd_val / usd_val
 
 
+
 def capture_snapshot(account: str = ACCOUNT) -> tuple[dict, list[dict]]:
     config = get_client_config()
     trade_client = TradeClient(config)
