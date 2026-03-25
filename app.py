@@ -12,6 +12,7 @@ from database import (
     get_latest_snapshot_date,
     get_snapshots,
     init_db,
+    save_bank_account_snapshot,
     save_bank_accounts,
     save_cdp_holdings,
     save_snapshot,
@@ -72,6 +73,23 @@ if st.sidebar.button("👁 Show amounts" if _hidden else "👁 Hide amounts", wi
 
 st.sidebar.divider()
 
+def _compute_bank_totals_sgd(conn):
+    """Return (cash_sgd, fixed_deposits_sgd, outstanding_loans_sgd, total_sgd) for current bank accounts."""
+    ba_df = get_bank_accounts(conn)
+    if ba_df.empty:
+        return 0.0, 0.0, 0.0, 0.0
+    usdsgd = get_last_usdsgd_rate(conn) or 1.0
+    ba_df = ba_df.copy()
+    for col in ["cash", "fixed_deposits", "outstanding_loans"]:
+        ba_df[col] = ba_df[col].fillna(0).astype(float)
+    def to_sgd(row, col):
+        return row[col] * usdsgd if row["currency"] == "USD" else row[col]
+    cash_sgd = ba_df.apply(lambda r: to_sgd(r, "cash"), axis=1).sum()
+    fd_sgd   = ba_df.apply(lambda r: to_sgd(r, "fixed_deposits"), axis=1).sum()
+    loan_sgd = ba_df.apply(lambda r: to_sgd(r, "outstanding_loans"), axis=1).sum()
+    return cash_sgd, fd_sgd, loan_sgd, cash_sgd + fd_sgd - loan_sgd
+
+
 if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     today = date.today().isoformat()
     tiger_done = get_latest_snapshot_date(conn, broker="tiger") == today
@@ -101,6 +119,14 @@ if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
             except Exception as exc:
                 errors.append(f"MooMoo: {exc}")
 
+            try:
+                status.write("Saving bank account snapshot...")
+                cash_sgd, fd_sgd, loan_sgd, bank_total = _compute_bank_totals_sgd(conn)
+                save_bank_account_snapshot(conn, today, bank_total, cash_sgd, fd_sgd, loan_sgd)
+                status.write(f"Banks: SGD {bank_total:,.2f}")
+            except Exception as exc:
+                errors.append(f"Banks: {exc}")
+
             if errors:
                 status.update(label="Completed with errors: " + "; ".join(errors), state="error")
             else:
@@ -108,32 +134,78 @@ if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
             st.rerun()
 
 # ---------------------------------------------------------------------------
+# Live data fetch (shared by Overview and Holdings)
+# ---------------------------------------------------------------------------
+@st.fragment(run_every=30)
+def fetch_live_data():
+    usdsgd = get_last_usdsgd_rate(conn) or 1.0
+
+    try:
+        config = get_client_config()
+        trade_client = TradeClient(config)
+        positions = get_positions(trade_client, TIGER_ACCOUNT)
+        total_sgd = sum(
+            p["market_value"] * usdsgd if p["currency"] == "USD" else p["market_value"]
+            for p in positions
+        )
+        st.session_state["tiger_holdings"] = positions
+        st.session_state["tiger_equities_sgd"] = total_sgd
+        st.session_state["tiger_holdings_error"] = None
+    except Exception as exc:
+        st.session_state["tiger_holdings_error"] = str(exc)
+
+    try:
+        positions = moomoo_get_positions_live()
+        total_sgd = sum(
+            p["market_value"] * usdsgd if p["currency"] == "USD" else p["market_value"]
+            for p in positions
+        )
+        st.session_state["moomoo_holdings"] = positions
+        st.session_state["moomoo_equities_sgd"] = total_sgd
+        st.session_state["moomoo_holdings_error"] = None
+    except Exception as exc:
+        st.session_state["moomoo_holdings_error"] = str(exc)
+
+    cdp_df = get_cdp_holdings(conn)
+    if not cdp_df.empty:
+        symbols = cdp_df["symbol"].str.upper().tolist()
+        try:
+            prices = get_sgx_prices(symbols)
+            cdp_total = sum(
+                float(row["quantity"] or 0) * prices.get(str(row["symbol"]).upper(), 0.0)
+                for _, row in cdp_df.iterrows()
+            )
+            st.session_state["cdp_equities_sgd"] = cdp_total
+            st.session_state["cdp_prices"] = prices
+        except Exception:
+            pass
+    else:
+        st.session_state["cdp_equities_sgd"] = 0.0
+
+    st.session_state["live_data_updated_at"] = datetime.now().strftime("%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
 # Main tabs
 # ---------------------------------------------------------------------------
 st.title("Investment Portfolio")
+fetch_live_data()
 tab_overview, tab_holdings, tab_history, tab_banks = st.tabs(["Overview", "Holdings", "History", "Bank Accounts"])
 
 
 # --- Overview ---------------------------------------------------------------
 @st.fragment(run_every=30)
 def overview_tab():
-    df = get_combined_daily_totals(conn)
-
-    if df.empty:
-        st.info("No snapshots yet. Click **Capture Snapshot** in the sidebar to get started.")
-        return
-
-    latest = df.iloc[-1]
-    prev = df.iloc[-2] if len(df) > 1 else None
     hidden = st.session_state.get("hide_amounts", False)
 
     def mask(val):
         return "****" if hidden else val
 
-    def delta(col):
-        if hidden or prev is None:
-            return None
-        return f"{latest[col] - prev[col]:+,.0f}"
+    # Live equities from all 3 brokers (populated by fetch_live_data)
+    tiger_eq = st.session_state.get("tiger_equities_sgd") or 0.0
+    moomoo_eq = st.session_state.get("moomoo_equities_sgd") or 0.0
+    cdp_eq = st.session_state.get("cdp_equities_sgd") or 0.0
+    total_equities = tiger_eq + moomoo_eq + cdp_eq
 
     # Bank accounts total in SGD
     ba_df = get_bank_accounts(conn)
@@ -151,43 +223,53 @@ def overview_tab():
         )
         bank_total_sgd = ba_df["subtotal_sgd"].sum()
 
-    net_worth = latest["total_sgd"] + bank_total_sgd
+    net_worth = total_equities + bank_total_sgd
 
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric("Net Worth (SGD)", mask(f"${net_worth:,.0f}"))
-    col2.metric("Tiger Portfolio", mask(f"${latest['total_sgd']:,.0f}"), delta("total_sgd"))
-    col3.metric("Cash (Tiger)", mask(f"${latest['cash_sgd']:,.0f}"), delta("cash_sgd"))
-    col4.metric("Equities (Tiger)", mask(f"${latest['equities_sgd']:,.0f}"), delta("equities_sgd"))
+    col2.metric("Tiger Equities", mask(f"${tiger_eq:,.0f}"))
+    col3.metric("MooMoo Equities", mask(f"${moomoo_eq:,.0f}"))
+    col4.metric("CDP Equities", mask(f"${cdp_eq:,.0f}"))
     col5.metric("Bank Accounts", mask(f"${bank_total_sgd:,.0f}"))
-    st.caption("Combined across Tiger Brokers and MooMoo")
+
+    updated_at = st.session_state.get("live_data_updated_at", "—")
+    st.caption(f"Live data · Last updated: {updated_at}")
 
     if hidden:
         st.info("Charts hidden. Click **Show amounts** in the sidebar to reveal.")
         return
 
-    st.subheader("Total Portfolio Value Over Time")
+    df = get_combined_daily_totals(conn)
+    if df.empty:
+        return
+
+    st.subheader("Net Worth Over Time")
     fig_line = px.line(
         df,
         x="date",
-        y="total_sgd",
+        y="net_worth_sgd",
         markers=True,
-        labels={"date": "Date", "total_sgd": "Value (SGD)"},
+        labels={"date": "Date", "net_worth_sgd": "Net Worth (SGD)"},
     )
     fig_line.update_layout(showlegend=False, hovermode="x unified")
     st.plotly_chart(fig_line, width='stretch')
 
-    st.subheader("Cash vs Equities")
+    st.subheader("Breakdown Over Time")
     fig_bar = px.bar(
         df,
         x="date",
-        y=["cash_sgd", "equities_sgd"],
+        y=["bank_total_sgd", "cash_sgd", "equities_sgd"],
         barmode="stack",
         labels={"date": "Date", "value": "Value (SGD)", "variable": ""},
-        color_discrete_map={"cash_sgd": "#4CAF50", "equities_sgd": "#2196F3"},
+        color_discrete_map={
+            "bank_total_sgd": "#FF9800",
+            "cash_sgd": "#4CAF50",
+            "equities_sgd": "#2196F3",
+        },
     )
     fig_bar.for_each_trace(
         lambda t: t.update(
-            name={"cash_sgd": "Cash", "equities_sgd": "Equities"}.get(t.name, t.name)
+            name={"bank_total_sgd": "Banks", "cash_sgd": "Cash", "equities_sgd": "Equities"}.get(t.name, t.name)
         )
     )
     fig_bar.update_layout(hovermode="x unified")
@@ -201,20 +283,11 @@ with tab_overview:
 # --- Holdings (live) --------------------------------------------------------
 @st.fragment(run_every=30)
 def broker_holdings_fragment():
+    usdsgd = get_last_usdsgd_rate(conn) or 1.0
     col_tiger, col_moomoo = st.columns(2)
 
     with col_tiger:
         st.markdown("**Tiger Brokers**")
-        with st.spinner("Fetching Tiger positions..."):
-            try:
-                config = get_client_config()
-                trade_client = TradeClient(config)
-                st.session_state["tiger_holdings"] = get_positions(trade_client, TIGER_ACCOUNT)
-                st.session_state["tiger_holdings_error"] = None
-            except Exception as exc:
-                st.session_state["tiger_holdings"] = None
-                st.session_state["tiger_holdings_error"] = str(exc)
-
         if st.session_state.get("tiger_holdings_error"):
             st.error(f"Could not fetch holdings: {st.session_state['tiger_holdings_error']}")
         elif st.session_state.get("tiger_holdings") is not None:
@@ -222,22 +295,21 @@ def broker_holdings_fragment():
             if positions:
                 pos_df = pd.DataFrame(positions)[
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
-                ]
-                pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency"]
+                ].copy()
+                pos_df["market_value_sgd"] = pos_df.apply(
+                    lambda r: r["market_value"] * usdsgd if r["currency"] == "USD" else r["market_value"], axis=1
+                )
+                pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency", "Value (SGD)"]
                 st.dataframe(pos_df, width='stretch', hide_index=True)
+                total_sgd = pos_df["Value (SGD)"].sum()
+                st.metric("Tiger Equities Total (SGD)", f"${total_sgd:,.2f}", help=f"USD converted at {usdsgd:.4f}")
             else:
                 st.info("No open positions found.")
+        else:
+            st.info("Loading...")
 
     with col_moomoo:
         st.markdown("**MooMoo (Futu)**")
-        with st.spinner("Fetching MooMoo positions..."):
-            try:
-                st.session_state["moomoo_holdings"] = moomoo_get_positions_live()
-                st.session_state["moomoo_holdings_error"] = None
-            except Exception as exc:
-                st.session_state["moomoo_holdings"] = None
-                st.session_state["moomoo_holdings_error"] = str(exc)
-
         if st.session_state.get("moomoo_holdings_error"):
             st.error(f"Could not fetch holdings: {st.session_state['moomoo_holdings_error']}")
         elif st.session_state.get("moomoo_holdings") is not None:
@@ -245,13 +317,21 @@ def broker_holdings_fragment():
             if positions:
                 pos_df = pd.DataFrame(positions)[
                     ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
-                ]
-                pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency"]
+                ].copy()
+                pos_df["market_value_sgd"] = pos_df.apply(
+                    lambda r: r["market_value"] * usdsgd if r["currency"] == "USD" else r["market_value"], axis=1
+                )
+                pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency", "Value (SGD)"]
                 st.dataframe(pos_df, width='stretch', hide_index=True)
+                total_sgd = pos_df["Value (SGD)"].sum()
+                st.metric("MooMoo Equities Total (SGD)", f"${total_sgd:,.2f}", help=f"USD converted at {usdsgd:.4f}")
             else:
                 st.info("No open positions found.")
+        else:
+            st.info("Loading...")
 
-    st.caption(f"Auto-refreshes every 30s · Last updated: {datetime.now().strftime('%H:%M:%S')}")
+    updated_at = st.session_state.get("live_data_updated_at", "—")
+    st.caption(f"Auto-refreshes every 30s · Last updated: {updated_at}")
 
 
 with tab_holdings:
@@ -281,37 +361,35 @@ with tab_holdings:
         st.rerun()
 
     if not cdp_df.empty:
-        symbols = cdp_df["symbol"].str.upper().tolist()
-        with st.spinner("Fetching SGX prices from Tiger..."):
-            try:
-                prices = get_sgx_prices(symbols)
-                rows = []
-                total_cdp_sgd = 0.0
-                for _, row in cdp_df.iterrows():
-                    sym = str(row["symbol"]).upper()
-                    qty = float(row["quantity"] or 0)
-                    price = prices.get(sym, 0.0)
-                    value = qty * price
-                    total_cdp_sgd += value
-                    rows.append({
-                        "Symbol": sym,
-                        "Quantity": int(qty),
-                        "Price (SGD)": price,
-                        "Value (SGD)": value,
-                    })
-                val_df = pd.DataFrame(rows)
-                st.dataframe(
-                    val_df,
-                    column_config={
-                        "Price (SGD)": st.column_config.NumberColumn("Price (SGD)", format="%.4f"),
-                        "Value (SGD)": st.column_config.NumberColumn("Value (SGD)", format="%.2f"),
-                    },
-                    width="stretch",
-                    hide_index=True,
-                )
-                st.metric("CDP Total (SGD)", f"${total_cdp_sgd:,.2f}")
-            except Exception as exc:
-                st.error(f"Could not fetch SGX prices: {exc}")
+        prices = st.session_state.get("cdp_prices", {})
+        if prices:
+            rows = []
+            total_cdp_sgd = 0.0
+            for _, row in cdp_df.iterrows():
+                sym = str(row["symbol"]).upper()
+                qty = float(row["quantity"] or 0)
+                price = prices.get(sym, 0.0)
+                value = qty * price
+                total_cdp_sgd += value
+                rows.append({
+                    "Symbol": sym,
+                    "Quantity": int(qty),
+                    "Price (SGD)": price,
+                    "Value (SGD)": value,
+                })
+            val_df = pd.DataFrame(rows)
+            st.dataframe(
+                val_df,
+                column_config={
+                    "Price (SGD)": st.column_config.NumberColumn("Price (SGD)", format="%.4f"),
+                    "Value (SGD)": st.column_config.NumberColumn("Value (SGD)", format="%.2f"),
+                },
+                width="stretch",
+                hide_index=True,
+            )
+            st.metric("CDP Total (SGD)", f"${total_cdp_sgd:,.2f}")
+        else:
+            st.info("CDP prices loading... (auto-refreshes every 30s)")
 
 
 # --- History ----------------------------------------------------------------

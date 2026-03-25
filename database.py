@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -56,6 +57,17 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             quantity REAL NOT NULL DEFAULT 0
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS bank_account_snapshots (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            date                  TEXT NOT NULL UNIQUE,
+            cash_sgd              REAL DEFAULT 0,
+            fixed_deposits_sgd    REAL DEFAULT 0,
+            outstanding_loans_sgd REAL DEFAULT 0,
+            total_sgd             REAL DEFAULT 0,
+            captured_at           TEXT NOT NULL
+        )
+    """)
     conn.commit()
     return conn
 
@@ -104,17 +116,45 @@ def get_latest_snapshot_date(conn: sqlite3.Connection, broker: str | None = None
     return row[0] if row else None
 
 
+def save_bank_account_snapshot(
+    conn: sqlite3.Connection,
+    date: str,
+    total_sgd: float,
+    cash_sgd: float = 0.0,
+    fixed_deposits_sgd: float = 0.0,
+    outstanding_loans_sgd: float = 0.0,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO bank_account_snapshots
+            (date, cash_sgd, fixed_deposits_sgd, outstanding_loans_sgd, total_sgd, captured_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(date) DO UPDATE SET
+            cash_sgd              = excluded.cash_sgd,
+            fixed_deposits_sgd    = excluded.fixed_deposits_sgd,
+            outstanding_loans_sgd = excluded.outstanding_loans_sgd,
+            total_sgd             = excluded.total_sgd,
+            captured_at           = excluded.captured_at
+        """,
+        (date, cash_sgd, fixed_deposits_sgd, outstanding_loans_sgd, total_sgd, datetime.now().isoformat()),
+    )
+    conn.commit()
+
+
 def get_combined_daily_totals(conn: sqlite3.Connection) -> pd.DataFrame:
     return pd.read_sql_query(
         """
-        SELECT date,
-               SUM(total_sgd)    AS total_sgd,
-               SUM(cash_sgd)     AS cash_sgd,
-               SUM(equities_sgd) AS equities_sgd,
-               AVG(usdsgd_rate)  AS usdsgd_rate
-        FROM snapshots
-        GROUP BY date
-        ORDER BY date ASC
+        SELECT s.date,
+               SUM(s.total_sgd) + COALESCE(b.total_sgd, 0)    AS net_worth_sgd,
+               SUM(s.total_sgd)                                AS broker_total_sgd,
+               SUM(s.cash_sgd)                                 AS cash_sgd,
+               SUM(s.equities_sgd)                             AS equities_sgd,
+               AVG(s.usdsgd_rate)                              AS usdsgd_rate,
+               COALESCE(b.total_sgd, 0)                        AS bank_total_sgd
+        FROM snapshots s
+        LEFT JOIN bank_account_snapshots b ON s.date = b.date
+        GROUP BY s.date
+        ORDER BY s.date ASC
         """,
         conn,
     )
