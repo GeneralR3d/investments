@@ -170,18 +170,28 @@ def capture_snapshot() -> tuple[dict, list[dict]]:
 
 
 def get_positions_live() -> list[dict]:
+    """Returns one dict per account: {acc_id, positions (equities only), mmf (or None)}.
+    All position dicts include market_value_sgd.
+    """
     rates = get_fx_rates()
     acc_ids = _get_real_acc_ids()
     if not acc_ids:
         return []
-    all_positions: list[dict] = []
+    accounts: list[dict] = []
     with _open_ctx() as trd_ctx:
         for acc_id in acc_ids:
-            all_positions.extend(_get_positions(trd_ctx, acc_id))
+            equity_positions = []
+            for pos in _get_positions(trd_ctx, acc_id):
+                pos["market_value_sgd"] = _to_sgd(pos["market_value"], pos["currency"], rates)
+                equity_positions.append(pos)
 
+            mmf = None
             ret, data = trd_ctx.accinfo_query(trd_env=TrdEnv.REAL, acc_id=acc_id)
             if ret == RET_OK and not data.empty:
                 fund_pos = _fund_position(data.iloc[0], rates)
                 if fund_pos:
-                    all_positions.append(fund_pos)
-    return all_positions
+                    fund_pos["market_value_sgd"] = _to_sgd(fund_pos["market_value"], fund_pos["currency"], rates)
+                    mmf = fund_pos
+
+            accounts.append({"acc_id": acc_id, "positions": equity_positions, "mmf": mmf})
+    return accounts

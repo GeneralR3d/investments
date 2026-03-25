@@ -185,12 +185,13 @@ def fetch_live_data():
         st.session_state["tiger_holdings_error"] = str(exc)
 
     try:
-        positions = moomoo_get_positions_live()
+        accounts = moomoo_get_positions_live()
         total_sgd = sum(
-            p["market_value"] * usdsgd if p["currency"] == "USD" else p["market_value"]
-            for p in positions
+            sum(p["market_value_sgd"] for p in acc["positions"])
+            + (acc["mmf"]["market_value_sgd"] if acc["mmf"] else 0.0)
+            for acc in accounts
         )
-        st.session_state["moomoo_holdings"] = positions
+        st.session_state["moomoo_accounts"] = accounts
         st.session_state["moomoo_equities_sgd"] = total_sgd
         st.session_state["moomoo_holdings_error"] = None
     except Exception as exc:
@@ -342,21 +343,31 @@ def broker_holdings_fragment():
         st.markdown("**MooMoo (Futu)**")
         if st.session_state.get("moomoo_holdings_error"):
             st.error(f"Could not fetch holdings: {st.session_state['moomoo_holdings_error']}")
-        elif st.session_state.get("moomoo_holdings") is not None:
-            positions = st.session_state["moomoo_holdings"]
-            if positions:
-                pos_df = pd.DataFrame(positions)[
-                    ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency"]
-                ].copy()
-                pos_df["market_value_sgd"] = pos_df.apply(
-                    lambda r: r["market_value"] * usdsgd if r["currency"] == "USD" else r["market_value"], axis=1
-                )
-                pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency", "Value (SGD)"]
-                st.dataframe(pos_df, width='stretch', hide_index=True)
-                total_sgd = pos_df["Value (SGD)"].sum()
-                st.metric("MooMoo Equities Total (SGD)", f"${total_sgd:,.2f}", help=f"USD converted at {usdsgd:.4f}")
+        elif st.session_state.get("moomoo_accounts") is not None:
+            accounts = st.session_state["moomoo_accounts"]
+            if accounts:
+                moomoo_total_sgd = 0.0
+                for acc in accounts:
+                    st.caption(f"Account {acc['acc_id']}")
+                    positions = acc["positions"]
+                    if positions:
+                        pos_df = pd.DataFrame(positions)[
+                            ["symbol", "quantity", "avg_cost", "market_price", "market_value", "currency", "market_value_sgd"]
+                        ].copy()
+                        pos_df.columns = ["Symbol", "Qty", "Avg Cost", "Market Price", "Market Value", "Currency", "Value (SGD)"]
+                        st.dataframe(pos_df, width='stretch', hide_index=True)
+                        moomoo_total_sgd += pos_df["Value (SGD)"].sum()
+                    else:
+                        st.info("No equity positions.")
+                    mmf = acc["mmf"]
+                    if mmf:
+                        st.markdown("**Money Market Funds**")
+                        mmf_sgd = mmf["market_value_sgd"]
+                        st.metric("MMF (SGD)", f"${mmf_sgd:,.2f}")
+                        moomoo_total_sgd += mmf_sgd
+                st.metric("MooMoo Total (SGD)", f"${moomoo_total_sgd:,.2f}")
             else:
-                st.info("No open positions found.")
+                st.info("No accounts found.")
         else:
             st.info("Loading...")
 
