@@ -94,11 +94,12 @@ if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
     today = date.today().isoformat()
     tiger_done = get_latest_snapshot_date(conn, broker="tiger") == today
     moomoo_done = get_latest_snapshot_date(conn, broker="moomoo") == today
+    cdp_done = get_latest_snapshot_date(conn, broker="cdp") == today
 
-    if tiger_done and moomoo_done:
-        st.sidebar.warning("Already captured both brokers today.")
+    if tiger_done and moomoo_done and cdp_done:
+        st.sidebar.warning("Already captured today.")
     else:
-        with st.sidebar.status("Fetching snapshots...", expanded=True) as status:
+        with st.sidebar.status("Capturing net worth snapshot...", expanded=True) as status:
             errors = []
 
             try:
@@ -118,6 +119,46 @@ if st.sidebar.button("Capture Snapshot", type="primary", width='stretch'):
                     status.write(f"MooMoo: SGD {snapshot['total_sgd']:,.2f}")
             except Exception as exc:
                 errors.append(f"MooMoo: {exc}")
+
+            try:
+                if not cdp_done:
+                    status.write("Fetching CDP (SGX) prices...")
+                    cdp_df = get_cdp_holdings(conn)
+                    if not cdp_df.empty:
+                        symbols = cdp_df["symbol"].str.upper().tolist()
+                        prices = get_sgx_prices(symbols)
+                        cdp_positions = []
+                        cdp_total = 0.0
+                        for _, row in cdp_df.iterrows():
+                            sym = str(row["symbol"]).upper()
+                            qty = float(row["quantity"] or 0)
+                            price = prices.get(sym, 0.0)
+                            value = qty * price
+                            cdp_total += value
+                            cdp_positions.append({
+                                "symbol": sym,
+                                "quantity": qty,
+                                "avg_cost": None,
+                                "market_price": price,
+                                "market_value": value,
+                                "currency": "SGD",
+                                "market_value_sgd": value,
+                            })
+                        usdsgd = get_last_usdsgd_rate(conn) or 1.0
+                        cdp_snapshot = {
+                            "captured_at": datetime.now().isoformat(),
+                            "date": today,
+                            "total_sgd": cdp_total,
+                            "cash_sgd": 0.0,
+                            "equities_sgd": cdp_total,
+                            "usdsgd_rate": usdsgd,
+                        }
+                        save_snapshot(conn, cdp_snapshot, cdp_positions, broker="cdp")
+                        status.write(f"CDP: SGD {cdp_total:,.2f}")
+                    else:
+                        status.write("CDP: no holdings, skipping")
+            except Exception as exc:
+                errors.append(f"CDP: {exc}")
 
             try:
                 status.write("Saving bank account snapshot...")

@@ -22,7 +22,7 @@ Four-file structure with clear separation of concerns:
 
 ## Key design decisions
 
-- **One snapshot per broker per day** — enforced in the UI by comparing today's date against `get_latest_snapshot_date(conn, broker=...)`. No DB-level constraint; the check is in the sidebar button handler.
+- **One snapshot per source per day** — enforced in the UI by comparing today's date against `get_latest_snapshot_date(conn, broker=...)`. No DB-level constraint; the check is in the sidebar button handler. "Capture Snapshot" captures all four sources: Tiger, MooMoo, CDP (SGX via live prices), and bank accounts. CDP is stored as `broker='cdp'` in the `snapshots` table so `get_combined_daily_totals()` includes it automatically.
 - **Gold ETFs are equities** — no special categorisation; all non-cash positions go into `equities_sgd`.
 - **Tiger FX conversion** — `QuoteClient.get_financial_exchange_rate(['USD', 'SGD'], today)` returns a DataFrame where `value` = "units of that currency per 1 USD". USDSGD rate = `sgd_value / usd_value`.
 - **MooMoo FX conversion** — uses `open.er-api.com/v6/latest/USD` public API; falls back to a hardcoded constant if unreachable.
