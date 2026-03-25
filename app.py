@@ -271,7 +271,13 @@ def overview_tab():
     hidden = st.session_state.get("hide_amounts", False)
 
     def mask(val):
-        return "****" if hidden else val
+        if not hidden:
+            return val
+        # Keep last 3 characters (digits), replace the rest with *
+        s = str(val)
+        if len(s) <= 3:
+            return s
+        return "*" * (len(s) - 3) + s[-3:]
 
     # Live equities from all 3 brokers (populated by fetch_live_data)
     tiger_eq = st.session_state.get("tiger_equities_sgd") or 0.0
@@ -319,10 +325,6 @@ def overview_tab():
     updated_at = st.session_state.get("live_data_updated_at", "—")
     st.caption(f"Live data · Last updated: {updated_at}")
 
-    if hidden:
-        st.info("Charts hidden. Click **Show amounts** in the sidebar to reveal.")
-        return
-
     df = get_combined_daily_totals(conn)
     if df.empty:
         return
@@ -333,7 +335,11 @@ def overview_tab():
     fig_line.add_trace(go.Scatter(x=df["date"], y=df["equities_sgd"], mode="lines+markers", name="Equities", line=dict(color="#FF9800")))
     fig_line.add_trace(go.Scatter(x=df["date"], y=df["total_cash_sgd"], mode="lines+markers", name="Cash", line=dict(color="#FFD600")))
     fig_line.add_trace(go.Scatter(x=df["date"], y=df["crypto_sgd"], mode="lines+markers", name="Crypto", line=dict(color="#E91E63")))
-    fig_line.update_layout(hovermode="x unified", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0))
+    fig_line.update_layout(
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        yaxis=dict(visible=not hidden),
+    )
     st.plotly_chart(fig_line, width='stretch')
 
     st.subheader("Breakdown Over Time")
@@ -354,7 +360,7 @@ def overview_tab():
             name={"total_cash_sgd": "Cash", "equities_sgd": "Equities", "crypto_sgd": "Crypto"}.get(t.name, t.name)
         )
     )
-    fig_bar.update_layout(hovermode="x unified")
+    fig_bar.update_layout(hovermode="x unified", yaxis=dict(visible=not hidden))
     st.plotly_chart(fig_bar, width='stretch')
 
     # --- CAGR ---------------------------------------------------------------
@@ -396,6 +402,7 @@ def overview_tab():
         yaxis_title="SGD",
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        yaxis=dict(visible=not hidden),
     )
     st.plotly_chart(fig_proj, width='stretch')
     st.caption("Shaded band = ±3 pp around the selected growth rate.")
